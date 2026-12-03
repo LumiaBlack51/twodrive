@@ -527,20 +527,45 @@ mod tests {
         let backend = Backend::new(provider.clone());
         let worker =
             thread::spawn(move || run(&state, &profile, backend, "fixture".into(), vec![]));
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let report = loop {
-            let report = dir.read::<Value>("report.json").unwrap_or_default();
-            if matches!(report["state"].as_str(), Some("idle" | "error"))
-                || worker.is_finished()
-                || Instant::now() >= deadline
-            {
-                break report;
+        let report_path = dir.dir.join("report.json");
+        let wait_for_round = |after| {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                let report = fs::File::open(&report_path).ok().and_then(|file| {
+                    let modified = file.metadata().ok()?.modified().ok()?;
+                    let report = serde_json::from_reader::<_, Value>(file).ok()?;
+                    Some((report, modified))
+                });
+                if let Some((value, modified)) = report
+                    && modified > after
+                    && matches!(value["state"].as_str(), Some("idle" | "error"))
+                {
+                    break (value, modified);
+                }
+                if worker.is_finished() || Instant::now() >= deadline {
+                    break (Value::Null, after);
+                }
+                thread::sleep(Duration::from_millis(10));
             }
-            thread::sleep(Duration::from_millis(10));
         };
+        let (first, first_finished) = wait_for_round(std::time::UNIX_EPOCH);
+        let mut first_lookups = std::mem::take(&mut *provider.metadata_lookups.lock().unwrap());
+        let empty = "/backup/shared/left/empty";
+        let moved = provider
+            .list_all()
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.path == empty);
+        if let Some(entry) = &moved {
+            provider
+                .rename(&entry.remote_id, "/backup/moved-empty")
+                .unwrap();
+        }
+        let (second, _) = wait_for_round(first_finished);
         fs::write(dir.dir.join("folders.json"), b"stop disposable worker").unwrap();
         assert!(worker.join().unwrap().is_err());
-        assert_eq!(report["state"], "idle", "{report}");
+        assert_eq!(first["state"], "idle", "{first}");
+        assert_eq!(second["state"], "idle", "{second}");
 
         let expected = [
             "/backup",
@@ -550,15 +575,19 @@ mod tests {
             "/backup/shared/right",
             "/backup/shared/right/empty",
         ];
-        let mut lookups = provider.metadata_lookups.lock().unwrap().clone();
-        lookups.sort();
-        assert_eq!(lookups, expected);
+        first_lookups.sort();
+        assert_eq!(first_lookups, expected);
+        let mut second_lookups = provider.metadata_lookups.lock().unwrap().clone();
+        second_lookups.sort();
+        assert_eq!(second_lookups, expected);
         let remote = provider.list_all().unwrap();
         assert!(expected.iter().all(|path| {
             remote
                 .iter()
                 .any(|entry| entry.is_dir && entry.path.as_str() == *path)
         }));
+        let recovered = remote.iter().find(|entry| entry.path == empty).unwrap();
+        assert_ne!(recovered.remote_id, moved.unwrap().remote_id);
     }
 
     #[test]
