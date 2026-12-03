@@ -34,6 +34,15 @@ fn persist_atomic(output: tempfile::NamedTempFile, destination: &Path) -> anyhow
 }
 
 #[cfg(windows)]
+pub(crate) fn windows_replace_delay(
+    error: &std::io::Error,
+    retry: u64,
+) -> Option<std::time::Duration> {
+    (retry < 6 && matches!(error.raw_os_error(), Some(5 | 32 | 33)))
+        .then(|| std::time::Duration::from_millis(25 * (retry + 1)))
+}
+
+#[cfg(windows)]
 fn persist_windows(
     mut output: tempfile::NamedTempFile,
     destination: &Path,
@@ -46,11 +55,11 @@ fn persist_windows(
                 // Windows readers may temporarily omit FILE_SHARE_DELETE.
                 // Keep the same synced temporary file and old destination;
                 // never delete the old file or retry permanent failures forever.
-                if retry == 6 || !matches!(error.error.raw_os_error(), Some(5 | 32 | 33)) {
+                let Some(delay) = windows_replace_delay(&error.error, retry) else {
                     return Err(error.into());
-                }
+                };
                 output = error.file;
-                wait(std::time::Duration::from_millis(25 * (retry + 1)));
+                wait(delay);
             }
         }
     }

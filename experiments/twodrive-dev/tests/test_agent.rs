@@ -2,8 +2,8 @@ use iroh::{PublicKey, SecretKey};
 use serde_json::{Value, json};
 use std::{
     fs,
-    path::Path,
-    process::{Child, Command, Stdio},
+    path::{Path, PathBuf},
+    process::{Child, Command},
     thread,
     time::{Duration, Instant},
 };
@@ -12,11 +12,14 @@ use twodrive_dev::{
     test_agent::{Report, Signed},
 };
 const BIN: &str = env!("CARGO_BIN_EXE_twodrive-dev");
-struct Guard(Child);
+struct Guard {
+    child: Child,
+    log: PathBuf,
+}
 impl Drop for Guard {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 fn report(path: &Path, device: PublicKey) -> Option<Report> {
@@ -26,19 +29,37 @@ fn report(path: &Path, device: PublicKey) -> Option<Report> {
     device.verify(&bytes, &value.signature).ok()?;
     Some(value.payload)
 }
-fn wait(queue: &Path, device: PublicKey, seq: u64) -> Report {
-    let deadline = Instant::now() + Duration::from_secs(35);
-    loop {
-        if let Some(r) = report(&queue.join("response.json"), device)
-            && r.seq == seq
-        {
-            return r;
+impl Guard {
+    fn wait_for_report(&mut self, queue: &Path, device: PublicKey, seq: u64) -> Report {
+        let deadline = Instant::now() + Duration::from_secs(35);
+        loop {
+            let status = self.child.try_wait().unwrap();
+            let latest = report(&queue.join("response.json"), device);
+            let last_seq = latest.as_ref().map(|r| r.seq);
+            if let Some(reply) = latest
+                && reply.seq == seq
+            {
+                return reply;
+            }
+            if status.is_some() || Instant::now() >= deadline {
+                let log = fs::read(&self.log).unwrap_or_default();
+                panic!(
+                    "control response {seq} missing (agent exit: {status:?}, last verified sequence: {last_seq:?})\n{}",
+                    String::from_utf8_lossy(&log)
+                );
+            }
+            thread::sleep(Duration::from_millis(100));
         }
-        assert!(Instant::now() < deadline, "control response deadline");
-        thread::sleep(Duration::from_millis(100));
     }
 }
-fn job(state: &State, queue: &Path, session: &str, seq: u64, action: Value) -> Report {
+fn job(
+    agent: &mut Guard,
+    state: &State,
+    queue: &Path,
+    session: &str,
+    seq: u64,
+    action: Value,
+) -> Report {
     let input = state.dir.join(format!("input-{seq}.json"));
     let output = state.dir.join(format!("signed-{seq}.json"));
     fs::write(
@@ -64,7 +85,7 @@ fn job(state: &State, queue: &Path, session: &str, seq: u64, action: Value) -> R
     let _ = fs::remove_file(queue.join("command.json"));
     fs::rename(output, queue.join("command.json")).unwrap();
     let device: PublicKey = state.read("test-device.json").unwrap();
-    wait(queue, device, seq)
+    agent.wait_for_report(queue, device, seq)
 }
 #[test]
 fn paired_control_recovers_child_failure_rejects_replay_and_cleans_up() {
@@ -125,16 +146,20 @@ fn paired_control_recovers_child_failure_rejects_replay_and_cleans_up() {
             .args(["-Lifetime", "120"]);
         c
     };
-    let mut parent = Guard(
-        command
+    let log = temp.path().join("agent.log");
+    let output = fs::File::create(&log).unwrap();
+    let mut parent = Guard {
+        child: command
             .env("TMPDIR", &runtime)
             .env("TEMP", &runtime)
             .env("TMP", &runtime)
-            .stdout(Stdio::null())
+            .stdout(output.try_clone().unwrap())
+            .stderr(output)
             .spawn()
             .unwrap(),
-    );
-    let ready = wait(&queue, device, 0);
+        log,
+    };
+    let ready = parent.wait_for_report(&queue, device, 0);
     assert_eq!(ready.status, "ready");
     assert_eq!(
         ready.expires,
@@ -158,7 +183,15 @@ fn paired_control_recovers_child_failure_rejects_replay_and_cleans_up() {
     let session = ready.session;
     let start = |route, missing| json!({"action":"start","client":key.public(),"candidate_sha256":null,"route":route,"missing_interface":missing,"no_relay":true,"relay_only":false,"relays":[]});
     assert_eq!(
-        job(&owner, &queue, &session, 1, start("direct", true)).status,
+        job(
+            &mut parent,
+            &owner,
+            &queue,
+            &session,
+            1,
+            start("direct", true)
+        )
+        .status,
         "ok"
     );
     let replay = fs::read(queue.join("command.json")).unwrap();
@@ -166,7 +199,14 @@ fn paired_control_recovers_child_failure_rejects_replay_and_cleans_up() {
     let mut seq = 1;
     loop {
         seq += 1;
-        let r = job(&owner, &queue, &session, seq, json!({"action":"snapshot"}));
+        let r = job(
+            &mut parent,
+            &owner,
+            &queue,
+            &session,
+            seq,
+            json!({"action":"snapshot"}),
+        );
         if r.data["exited"] == true {
             assert_eq!(r.data["exit_code"], 1);
             assert!(r.data["stderr"].as_str().unwrap().contains("Error:"));
@@ -177,12 +217,27 @@ fn paired_control_recovers_child_failure_rejects_replay_and_cleans_up() {
     // The controller remains responsive after a real serve startup failure.
     seq += 1;
     assert_eq!(
-        job(&owner, &queue, &session, seq, start("system", false)).status,
+        job(
+            &mut parent,
+            &owner,
+            &queue,
+            &session,
+            seq,
+            start("system", false)
+        )
+        .status,
         "ok"
     );
     loop {
         seq += 1;
-        let r = job(&owner, &queue, &session, seq, json!({"action":"snapshot"}));
+        let r = job(
+            &mut parent,
+            &owner,
+            &queue,
+            &session,
+            seq,
+            json!({"action":"snapshot"}),
+        );
         if r.data["ready"] == true {
             assert!(r.data["address"]["id"].is_string());
             break;
@@ -195,15 +250,22 @@ fn paired_control_recovers_child_failure_rejects_replay_and_cleans_up() {
     thread::sleep(Duration::from_millis(400));
     assert_eq!(fs::read(queue.join("response.json")).unwrap(), response);
     seq += 1;
-    let done = job(&owner, &queue, &session, seq, json!({"action":"finish"}));
+    let done = job(
+        &mut parent,
+        &owner,
+        &queue,
+        &session,
+        seq,
+        json!({"action":"finish"}),
+    );
     assert_eq!(done.status, "finished");
     assert_eq!(done.data["temporary_child_removed"], true);
     let deadline = Instant::now() + Duration::from_secs(10);
-    while parent.0.try_wait().unwrap().is_none() {
+    while parent.child.try_wait().unwrap().is_none() {
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(100));
     }
-    assert!(parent.0.wait().unwrap().success());
+    assert!(parent.child.wait().unwrap().success());
     #[cfg(windows)]
     {
         let receipt: Value =
