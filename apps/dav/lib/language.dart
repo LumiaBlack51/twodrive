@@ -16,6 +16,10 @@ String tr(String key, [List<Object?> values = const []]) {
 }
 
 const _english = <String, String>{
+  '正在扫描备份': 'Scanning backup folders',
+  '已扫描 {arg0} 个目录 · 已检查 {arg1} 项':
+      'Scanned {arg0} folders · Checked {arg1} items',
+  '上次备份失败 · {arg0}': 'Last backup failure · {arg0}',
   '网盘': 'Drive',
   '备份需要处理，请查看该网盘的备份状态': 'Check the backup status for this drive.',
   '挂载进程已退出，请卸载后重试': 'The mount stopped. Unmount it and try again.',

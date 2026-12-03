@@ -6,6 +6,46 @@ import 'package:twodrive_dav/tray_panel.dart';
 import 'package:twodrive_dav/workspace_navigation.dart';
 
 void main() {
+  testWidgets('tray shows backup progress and the previous failure', (
+    tester,
+  ) async {
+    final backup = <String, Object>{
+      'state': 'scanning',
+      'folders': 1,
+      'scanned_directories': 22,
+      'scanned_entries': 104,
+      'last_error': '目录读取失败',
+    };
+    final client = StorageClient()
+      ..selected = 'fixture'
+      ..status = {'connected': true, 'profile': 'fixture', 'backup': backup};
+    addTearDown(client.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: ListenableBuilder(
+          listenable: client,
+          builder: (_, _) => TrayPanel(
+            client: client,
+            onManage: ([int page = 0]) async {},
+            onOpenFolder: () async {},
+            onQuit: () async {},
+          ),
+        ),
+      ),
+    );
+    expect(find.text('正在扫描备份'), findsOneWidget);
+    expect(find.text('已扫描 22 个目录 · 已检查 104 项'), findsOneWidget);
+    expect(find.text('上次备份失败 · 目录读取失败'), findsOneWidget);
+    backup['state'] = 'idle';
+    backup['completed_scan'] = true;
+    client.notifyListeners();
+    await tester.pump();
+    expect(find.text('已备份和同步'), findsOneWidget);
+    expect(find.text('已扫描 22 个目录 · 已检查 104 项'), findsNothing);
+    expect(find.text('上次备份失败 · 目录读取失败'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets(
     'tray Dashboard opens the workspace and retains its sidebar pages',
     (tester) async {
