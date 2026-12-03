@@ -118,8 +118,17 @@ impl DirectoryChecks {
         Ok(checks)
     }
 
-    fn is_due(&self, path: &str, now: u64) -> bool {
-        self.due.get(path).is_some_and(|deadline| *deadline <= now)
+    fn due_paths(&self, now: u64) -> BTreeSet<&str> {
+        let mut due: Vec<_> = self
+            .due
+            .iter()
+            .filter_map(|(path, &deadline)| (deadline <= now).then_some((deadline, path.as_str())))
+            .collect();
+        due.sort_unstable();
+        due.into_iter()
+            .take(DIRECTORY_RECHECKS_PER_ROUND)
+            .map(|(_, path)| path)
+            .collect()
     }
 
     fn save_round(
@@ -467,8 +476,7 @@ pub fn run(
         };
         let mut visited = BTreeSet::new();
         let mut checked_directories = BTreeMap::new();
-        let mut rechecks = 0;
-        let round_started = epoch_seconds();
+        let rechecks = directory_checks.due_paths(epoch_seconds());
         let result = (|| -> anyhow::Result<()> {
             if paused.exists() {
                 status["state"] = json!("paused");
@@ -505,12 +513,10 @@ pub fn run(
                             .as_ref()
                             .is_some_and(|dirs| dirs.contains(&remote));
                     let recheck = already_known
-                        && rechecks < DIRECTORY_RECHECKS_PER_ROUND
-                        && !checked_directories.contains_key(&remote)
-                        && directory_checks.is_due(&remote, round_started);
+                        && rechecks.contains(remote.as_str())
+                        && !checked_directories.contains_key(&remote);
                     if !already_known || recheck {
                         ensure_directory(&backend, &remote, &mut checked_directories)?;
-                        rechecks += usize::from(recheck);
                     }
                     if incremental {
                         visited.insert(remote.clone());
@@ -921,6 +927,36 @@ mod tests {
         );
         let refreshed: Manifest = dir.read("manifest.json").unwrap();
         assert_eq!(refreshed.directories.unwrap().len(), 4);
+    }
+
+    #[test]
+    fn onedrive_recheck_budget_prioritizes_the_oldest_deadlines() {
+        let paths: Vec<_> = (0..DIRECTORY_RECHECKS_PER_ROUND + 2)
+            .map(|index| format!("/backup/{index:02}"))
+            .collect();
+        let first_deadline = 100;
+        let mut checks = DirectoryChecks {
+            due: paths
+                .iter()
+                .cloned()
+                .map(|path| (path, first_deadline))
+                .collect(),
+            ..Default::default()
+        };
+        assert!(checks.due_paths(first_deadline - 1).is_empty());
+        let (first, tail) = paths.split_at(DIRECTORY_RECHECKS_PER_ROUND);
+        assert_eq!(
+            checks.due_paths(first_deadline),
+            first.iter().map(String::as_str).collect()
+        );
+
+        let next_deadline = first_deadline + DIRECTORY_RECHECK_INTERVAL.as_secs();
+        for path in first {
+            checks.due.insert(path.clone(), next_deadline);
+        }
+        let selected = checks.due_paths(next_deadline);
+        assert_eq!(selected.len(), DIRECTORY_RECHECKS_PER_ROUND);
+        assert!(tail.iter().all(|path| selected.contains(path.as_str())));
     }
 
     #[test]
