@@ -434,6 +434,20 @@ pub fn run(
     binding: String,
     protected: Vec<PathBuf>,
 ) -> anyhow::Result<()> {
+    run_rounds(state, p, backend, binding, protected, || {
+        thread::sleep(Duration::from_secs(10));
+        true
+    })
+}
+
+fn run_rounds(
+    state: &State,
+    p: &Profile,
+    backend: Backend,
+    binding: String,
+    protected: Vec<PathBuf>,
+    mut next_round: impl FnMut() -> bool,
+) -> anyhow::Result<()> {
     ensure!(
         backend.capabilities().backup(),
         "此连接不支持安全的文件夹备份"
@@ -668,7 +682,9 @@ pub fn run(
         }
         s.save("report.json", &status)?;
         cleanup_spool(state, p)?;
-        thread::sleep(Duration::from_secs(10));
+        if !next_round() {
+            return Ok(());
+        }
     }
 }
 
@@ -869,36 +885,34 @@ mod tests {
         )
         .unwrap();
         let backend = Backend::new(provider.clone());
-        let worker = thread::spawn(move || {
-            run(&state, &profile, backend, "incremental-test".into(), vec![])
-        });
-        let wait_for_scan = |directories| {
-            let deadline = Instant::now() + Duration::from_secs(14);
-            loop {
-                let report = dir.read::<Value>("report.json").unwrap_or_default();
-                if (report["state"] == "idle"
-                    && report["scanned_directories"] == json!(directories))
-                    || report["state"] == "error"
-                    || worker.is_finished()
-                    || Instant::now() >= deadline
-                {
-                    break report;
+        let mut rounds = 0;
+        run_rounds(
+            &state,
+            &profile,
+            backend,
+            "incremental-test".into(),
+            vec![],
+            || {
+                rounds += 1;
+                if rounds == 2 {
+                    return false;
                 }
-                thread::sleep(Duration::from_millis(10));
-            }
-        };
-        let first = wait_for_scan(3);
-        let first_lookups = provider.metadata_lookups.lock().unwrap().clone();
-        fs::create_dir(source.join("new-empty")).unwrap();
-        fs::write(source.join("changed/file.txt"), b"local update").unwrap();
-        let second = wait_for_scan(4);
-        fs::write(dir.dir.join("folders.json"), b"stop disposable worker").unwrap();
-        assert!(worker.join().unwrap().is_err());
-
-        assert_eq!(first["state"], "idle", "{first}");
-        assert_eq!(first["scanned_entries"], 4);
-        assert!(first_lookups.is_empty(), "{first_lookups:?}");
+                let first: Value = dir.read("report.json").unwrap();
+                assert_eq!(first["state"], "idle", "{first}");
+                assert_eq!(first["scanned_directories"], 3);
+                assert_eq!(first["scanned_entries"], 4);
+                let lookups = provider.metadata_lookups.lock().unwrap();
+                assert!(lookups.is_empty(), "{lookups:?}");
+                fs::create_dir(source.join("new-empty")).unwrap();
+                fs::write(source.join("changed/file.txt"), b"local update").unwrap();
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(rounds, 2);
+        let second: Value = dir.read("report.json").unwrap();
         assert_eq!(second["state"], "idle", "{second}");
+        assert_eq!(second["scanned_directories"], 4);
         assert_eq!(second["scanned_entries"], 5);
         let mut folders: Vec<_> = provider
             .metadata_lookups
