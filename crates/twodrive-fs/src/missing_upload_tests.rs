@@ -1287,6 +1287,15 @@ fn deleting_an_unconfirmed_create_does_not_remove_an_independent_remote() {
     assert_eq!(std::fs::read(&test.cache).unwrap(), EDIT);
 }
 
+fn edit_claimed_cache(cache: &Path) {
+    // Windows byte-range locks prevent writing through the second handle.
+    // Reuse the same cache name for a newer file while the old handle lives.
+    // On Unix exercise the in-place edit that FUSE applications can make.
+    #[cfg(windows)]
+    std::fs::rename(cache, cache.with_extension("previous")).unwrap();
+    std::fs::write(cache, vec![b'X'; EDIT.len()]).unwrap();
+}
+
 fn conflict_ack_after_edit(bound: bool, replace: bool) {
     let name = format!("conflict-ack-{bound}-{replace}");
     let test = if bound {
@@ -1318,7 +1327,7 @@ fn conflict_ack_after_edit(bound: bool, replace: bool) {
         } else {
             let old = db.get_by_remote_id(LOCAL).unwrap().unwrap();
             assert!(db.begin_cached_write(&old).unwrap());
-            std::fs::write(&newer, vec![b'X'; EDIT.len()]).unwrap();
+            edit_claimed_cache(&newer);
             db.mark_dirty_with_size(LOCAL, EDIT.len() as u64).unwrap();
         }
     }));
