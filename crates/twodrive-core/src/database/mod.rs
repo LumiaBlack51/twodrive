@@ -9,6 +9,7 @@ use crate::{FileRecord, FileState, MetadataEntry, NameExclusions};
 mod cache;
 pub mod cloud;
 mod delete_retry;
+mod delta_deletes;
 pub mod local_journal;
 mod metadata;
 mod mutations;
