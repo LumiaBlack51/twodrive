@@ -193,7 +193,7 @@ Windows 持久缓存以账号 binding 摘要隔离，重启前的版本声明持
 
 [Linux 适配层](../experiments/twodrive-dev/src/indexed_mount.rs) 直接使用浅层索引、后台容量查询、实时版本校验和已验证的文件快照。显示索引不授权读写。读取缓存只在本次挂载内有效。普通保存写入账号隔离的私有恢复目录，`flush` 和 `fsync` 在上传确认后回复。失败保留本机内容，避免在关闭时重放不确定的上传。新建文件在提交时仍按仅创建处理。已打开的写入文件不接受第二个写入句柄，重命名不覆盖已有目标。排除文件和 iCloud 临时锁沿用各自的本机规则。两家网盘仍缺少服务端原子条件覆盖。
 
-启动前检查同一账号的旧 VFS 元数据，发现未上传或不可判定条目即停止。保留旧数据、版本记录及恢复目录，不自动重放。Linux 端不再使用 rclone VFS 或挂载用回环 WebDAV。iCloud 的认证及协议访问仍需打包的 rclone。Windows 文件夹挂载继续使用 WinFsp 和 rclone。
+启动前检查同一账号的旧 VFS 元数据，发现未上传或不可判定条目即停止。保留旧数据、版本记录及恢复目录，不自动重放。Linux 端不再使用 rclone VFS 或挂载用回环 WebDAV。[iCloud 原生适配器](icloud-drive.md) 负责认证、容量查询及文件访问。Windows 文件夹挂载继续使用 WinFsp 和 rclone。
 
 验证见 [TD-20261212-01](incidents.md#td-20261212-01linux-development-部分挂载依赖-rclone-vfs)。下文的 Zorin 适配记录描述旧版本。
 

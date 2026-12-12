@@ -2,7 +2,6 @@
 import hashlib
 import importlib.util
 import io
-import json
 import os
 from pathlib import Path
 import subprocess
@@ -20,20 +19,16 @@ LICENSE = 'RCLONE-MOUNT-LICENSE.txt'
 RUNTIME = 'usr/lib/twodrive-dav/'
 DOC = 'usr/share/doc/twodrive-dav/'
 BASE = ('twodrive_dav', 'twodrive-dav-engine', 'twodrive-dev', 'twodrive-provider-login',
-        'rclone', 'rclone-component.json', 'lib/libapp.so', 'lib/libflutter_linux_gtk.so',
+        'lib/libapp.so', 'lib/libflutter_linux_gtk.so',
         'data/icudtl.dat')
 
 
 def bundle_fixture(bundle):
-    for name in (*BASE, 'data/flutter_assets/assets/app-icon.svg', 'docs/test.txt', 'RCLONE-README.txt'):
+    for name in (*BASE, 'data/flutter_assets/assets/app-icon.svg', 'docs/test.txt'):
         path = bundle / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b'synthetic ' + name.encode())
         path.chmod(0o755 if '/' not in name else 0o644)
-    (bundle / 'rclone-component.json').write_text(json.dumps({
-        'platform': 'linux-amd64',
-        'executable_sha256': hashlib.sha256((bundle / 'rclone').read_bytes()).hexdigest(),
-    }))
 
 
 def add_helper(bundle):
@@ -100,7 +95,12 @@ class DavPackageTests(unittest.TestCase):
              patch.object(checker.subprocess, 'Popen', return_value=TarProcess(tar_stream(self.entries))):
             checker.verify_dav(self.package, self.bundle)
 
-    def test_legacy_bundle_without_helper(self):
+    def test_rejects_obsolete_icloud_binary(self):
+        self.entries[RUNTIME + "rclone"] = (b"obsolete", 0o755)
+        with self.assertRaisesRegex(AssertionError, "legacy iCloud component"):
+            self.verify()
+
+    def test_native_bundle_without_helper(self):
         self.verify()
 
     def test_complete_pair_and_compressed_license(self):

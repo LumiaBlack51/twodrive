@@ -8,14 +8,14 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
-use twodrive_dev::{profile::Profile, provider::Backend, rclone_drive::RcloneDrive, state::State};
+use twodrive_dev::{icloud::ICloudDrive, profile::Profile, provider::Backend, state::State};
 
 pub fn descriptor() -> Value {
     json!({"id":"icloud","linux_mount_backend":"indexed_fuse","label":"iCloud Drive","account_label":"Apple 账号","icon":"cloud",
         "account_key":"name","summary_key":"name","identity_fields":["icloud_state"],"protected_paths":["icloud_state"],
         "network_modes":["system","direct"],"write_recovery_field":"icloud_state","write_policy":"写入前核对版本并保留本机原文件副本；云端不提供原子版本覆盖，同时编辑仍可能冲突。",
         "capabilities":{"mount":true,"upload":true,"manual_upload":true,"conditional_upload":false,"mkdir":true,"rename":true,"delete":true,"backup":false},
-        "help":"填写 Apple 账号和密码后点击登录；需要双重认证时会提示输入验证码。支持浏览、下载及解锁后的手动编辑；覆盖前保留本机恢复副本。",
+        "help":"填写 Apple 账号和密码后点击登录；需要双重认证时会提示输入验证码。支持浏览、下载和手动编辑；覆盖前保留本机恢复副本。",
         "login_action":"configure",
         "actions":[{"id":"configure","label":"登录 iCloud / 更新授权","input_fields":["icloud_state"],"credential_fields":["apple_id","password"]}],
         "fields":[
@@ -36,13 +36,10 @@ pub fn prepare(p: &mut Profile, state: &State) -> anyhow::Result<()> {
 }
 pub fn login_required(p: &Profile) -> bool {
     let path = Path::new(p.option("icloud_state"));
-    path.join("gui-auth.secret").exists()
-        || std::fs::read(path.join("auth.json"))
-            .ok()
-            .and_then(|bytes| {
-                serde_json::from_slice::<twodrive_dev::rclone_drive::Auth>(&bytes).ok()
-            })
-            .is_none_or(|auth| auth.kind != "icloud" || !auth.ready)
+    std::fs::read(path.join("auth.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<twodrive_dev::icloud::Auth>(&bytes).ok())
+        .is_none_or(|auth| auth.kind != "icloud" || !auth.ready)
 }
 pub fn validate(p: &Profile) -> anyhow::Result<()> {
     ensure!(
@@ -61,7 +58,7 @@ pub fn connect(
     network: Arc<twodrive_dev::network::Diagnostics>,
 ) -> anyhow::Result<Connection> {
     ensure!(!cancel.load(Ordering::Relaxed), "连接已取消");
-    let backend = RcloneDrive::connect(
+    let backend = ICloudDrive::connect(
         State::new(PathBuf::from(p.option("icloud_state")))?,
         &p.network_route,
         cancel,
@@ -79,7 +76,7 @@ pub fn connect(
 }
 pub fn restore(p: &Profile, recipe: &Value) -> anyhow::Result<Backend> {
     let route = recipe["route"].as_str().context("missing iCloud route")?;
-    let backend = RcloneDrive::connect(
+    let backend = ICloudDrive::connect(
         State::new(PathBuf::from(p.option("icloud_state")))?,
         route,
         &AtomicBool::new(false),
@@ -91,7 +88,7 @@ pub fn restore(p: &Profile, recipe: &Value) -> anyhow::Result<Backend> {
     Ok(Backend::new(backend.with_writable(p.writable)))
 }
 pub fn sign_out(p: &Profile) -> anyhow::Result<()> {
-    twodrive_dev::rclone_drive::sign_out(State::new(PathBuf::from(p.option("icloud_state")))?)
+    twodrive_dev::icloud::sign_out(State::new(PathBuf::from(p.option("icloud_state")))?)
 }
 pub fn action(
     state: &State,
@@ -100,7 +97,6 @@ pub fn action(
     cancel: &AtomicBool,
 ) -> anyhow::Result<Value> {
     ensure!(!cancel.load(Ordering::Relaxed), "已取消");
-    twodrive_dev::rclone_drive::binary()?;
     let requested = args["icloud_state"].as_str().unwrap_or_default();
     ensure!(
         action == "configure" || !requested.is_empty(),
@@ -116,5 +112,5 @@ pub fn action(
     };
     ensure!(path.is_absolute(), "登录目录必须是绝对路径");
     let private = State::new(path)?;
-    twodrive_dev::rclone_drive::gui_auth(private, action, args, cancel)
+    twodrive_dev::icloud::gui_auth(private, action, args, cancel)
 }

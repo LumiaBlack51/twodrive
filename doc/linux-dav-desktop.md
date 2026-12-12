@@ -4,7 +4,7 @@ The current dev Flutter desktop supports paired devices, WebDAV/NAS, OneDrive, G
 
 Download the [Development 0.1.1 Linux/Windows release](https://github.com/LumiaBlack51/twodrive/releases/tag/dev-v0.1.1), then verify its SHA256SUMS before running. The stable Linux daemon is separately available in [0.2.12-1](https://github.com/LumiaBlack51/twodrive/releases/tag/v0.2.12-1).
 
-The Linux source now uses TwoDrive FUSE for every mountable provider. OneDrive, Google Drive, WebDAV and writable peers retain their persistent queue. iCloud, Baidu and read-only peers use a shallow directory index. These mounts do not offer offline pinning. iCloud still uses the bundled rclone for authentication and cloud operations. Windows folder mounts still use rclone and WinFsp.
+The Linux source now uses TwoDrive FUSE for every mountable provider. OneDrive, Google Drive, WebDAV and writable peers retain their persistent queue. iCloud, Baidu and read-only peers use a shallow directory index. These mounts do not offer offline pinning. The native Rust iCloud provider handles sign-in, verification codes and Drive operations. Existing encrypted sessions are imported on a successful connection. If the session is expired, sign in again. Windows folder mounts still use rclone and WinFsp.
 
 Finish pending writes before upgrading. If the new worker reports dirty or unreadable legacy VFS metadata, keep the cache and resolve the edits with the previous client before retrying. See the [current provider contract](provider-integration-spec.md) and [earlier PR47 Linux verification](linux-zorin-2026-10-29.md).
 
@@ -48,8 +48,6 @@ cd apps/dav
 flutter pub get --enforce-lockfile
 flutter build linux --release
 cd ../..
-# Keep the pinned supporting component beside the portable runtime.
-python3 scripts/install-rclone-component.py --platform linux-amd64 --destination apps/dav/build/linux/x64/release/bundle
 python3 scripts/install-dav-desktop.py \
   --bundle apps/dav/build/linux/x64/release/bundle \
   --engine-dir experiments/twodrive-dev/target/release \

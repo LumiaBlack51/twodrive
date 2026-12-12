@@ -3,10 +3,21 @@ use super::*;
 use std::path::Component;
 #[cfg(windows)]
 use std::path::Prefix;
-use twodrive_dev::state::random_secret;
 #[cfg(windows)]
-use twodrive_dev::{rclone_drive, readonly_mount::Bridge};
+use twodrive_dev::readonly_mount::Bridge;
+use twodrive_dev::state::random_secret;
 
+#[cfg(windows)]
+fn windows_mount_binary() -> anyhow::Result<PathBuf> {
+    let path = std::env::var_os("TWODRIVE_RCLONE_BIN")
+        .map(PathBuf::from)
+        .unwrap_or(std::env::current_exe()?.with_file_name("rclone.exe"));
+    ensure!(
+        path.is_absolute() && path.is_file(),
+        "缺少 Windows 挂载组件"
+    );
+    Ok(path)
+}
 fn lifecycle(stage: &str) {
     if std::env::var_os("TWODRIVE_MOUNT_TRACE").is_some() {
         eprintln!("mount-lifecycle pid={} {stage}", std::process::id());
@@ -114,7 +125,7 @@ fn validate_target(path: &Path, private: &Path, protected: &[PathBuf]) -> anyhow
 pub(super) fn start(app: &App, p: &Profile, cancel: &AtomicBool) -> anyhow::Result<Process> {
     ensure!(installed(), "{}", missing_driver());
     #[cfg(windows)]
-    rclone_drive::binary()?;
+    windows_mount_binary()?;
     validate_target(
         &p.mount_path,
         &app.state.dir,
@@ -387,7 +398,7 @@ pub(super) fn worker(app: &App, p: &Profile) -> anyhow::Result<()> {
             Bridge::start(backend, &cache.dir)?
         };
         let (mut component, control) = start_component(
-            &rclone_drive::binary()?,
+            &windows_mount_binary()?,
             bridge.address,
             &bridge.token,
             &persistent.dir,

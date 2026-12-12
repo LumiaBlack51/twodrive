@@ -33,6 +33,12 @@ def require_idle_account(state):
             fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
 
+def read_only(engine, operation, *args, **kwargs):
+    if operation not in {'save_profile', 'connect', 'profiles', 'list', 'download', 'disconnect'}:
+        raise ValueError("Live iCloud probe refuses mutations")
+    return engine.call(operation, *args, **kwargs)
+
+
 def run(args):
     auth = json.loads((args.icloud_state / 'auth.json').read_text(encoding='utf-8'))
     if auth.get('kind') != 'icloud' or auth.get('ready') is not True:
@@ -49,13 +55,13 @@ def run(args):
         try:
             profile = dict(id='icloud-read-probe', name='Isolated read validation', kind='icloud',
                            icloud_state=str(args.icloud_state.resolve()), network_route='system', writable=False)
-            engine.call('save_profile', profile)
-            engine.call('connect', {'id': profile['id']}, timeout=180)
+            read_only(engine, 'save_profile', profile)
+            read_only(engine, 'connect', {'id': profile['id']}, timeout=180)
             checks['saved_human_login_connects'] = True
-            public = next(p for p in engine.call('profiles')['profiles'] if p['id'] == profile['id'])
-            assert not any(public['capabilities'].values()), 'Unexpected write capability'
-            checks['write_capabilities_disabled'] = True
-            listing = engine.call('list', {'path': '/'}, timeout=90)['entries']
+            public = next(p for p in read_only(engine, 'profiles')['profiles'] if p['id'] == profile['id'])
+            assert public['kind'] == 'icloud' and not public['capabilities']['backup']
+            checks['manual_provider_without_automatic_backup'] = True
+            listing = read_only(engine, 'list', {'path': '/'}, timeout=90)['entries']
             report['root_entry_count'] = len(listing)
             checks['root_shallow_listing'] = True
             directories = [p['path'] for p in listing if p['directory']]
@@ -63,7 +69,7 @@ def run(args):
             scanned = 0
             while not candidates and directories and scanned < 8:
                 folder = directories.pop(0)
-                rows = engine.call('list', {'path': folder}, timeout=90)['entries']
+                rows = read_only(engine, 'list', {'path': folder}, timeout=90)['entries']
                 scanned += 1
                 candidates.extend((p, folder) for p in rows if not p['directory'] and 0 < p['size'] <= args.max_bytes)
                 directories.extend(p['path'] for p in rows if p['directory'])
@@ -72,21 +78,21 @@ def run(args):
                 item, parent = candidates[0]
                 first, second = root / 'first.bin', root / 'second.bin'
                 for output in (first, second):
-                    engine.call('download', {'path': item['path'], 'output': str(output), 'size': item['size']}, timeout=420)
+                    read_only(engine, 'download', {'path': item['path'], 'output': str(output), 'size': item['size']}, timeout=420)
                 original = first.read_bytes()
                 assert len(original) == item['size'] and original == second.read_bytes(), 'Downloaded contents differ'
-                current = engine.call('list', {'path': parent}, timeout=90)['entries']
+                current = read_only(engine, 'list', {'path': parent}, timeout=90)['entries']
                 matching = [p for p in current if p['path'] == item['path']]
                 assert len(matching) == 1 and matching[0]['etag'] == item['etag'], 'Read metadata snapshot changed'
-                engine.call('download', {'path': item['path'], 'output': str(first)}, failure=True)
+                read_only(engine, 'download', {'path': item['path'], 'output': str(first)}, failure=True)
                 assert first.read_bytes() == original, 'Existing local download was overwritten'
                 checks.update(two_downloads_equal=True, metadata_snapshot_unchanged=True, local_no_clobber=True)
                 report.update(download_bytes=len(original), download_sha256=hashlib.sha256(original).hexdigest())
             else:
                 report['boundaries'].append('No existing small file was found within the browse budget; downloads remain unverified.')
-            engine.call('disconnect')
-            engine.call('connect', {'id': profile['id']}, timeout=180)
-            engine.call('list', {'path': '/'}, timeout=90)
+            read_only(engine, 'disconnect')
+            read_only(engine, 'connect', {'id': profile['id']}, timeout=180)
+            read_only(engine, 'list', {'path': '/'}, timeout=90)
             checks['saved_login_reconnects_without_prompt'] = True
         finally:
             engine.close()

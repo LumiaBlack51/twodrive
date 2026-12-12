@@ -11,6 +11,11 @@ spec.loader.exec_module(validation)
 
 
 class IdleAccountGuard(unittest.TestCase):
+    def test_live_probe_rejects_mutation_ipc_even_for_editable_accounts(self):
+        for action in ('upload', 'delete', 'rename', 'mkdir', 'mount', 'backup', 'provider_action'):
+            with self.assertRaisesRegex(ValueError, 'refuses mutations'):
+                validation.read_only(None, action)
+
     def test_idle_lock_is_released_and_active_lock_is_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
             state = Path(directory)
