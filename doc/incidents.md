@@ -1,5 +1,30 @@
 # TwoDrive 故障记录
 
+## TD-20261212-03：Windows 预览 CI 缺少 Flutter SDK 解压命令
+
+- 日期与环境：2026-12-12，PR #106，windows-latest 实际分配 windows-2025-vs2026 20261207.335.1。状态：已复现，修复待托管验证。
+- 关联：TD-20261104-04 涉及平台测试依赖，本次失败在项目编译前的 SDK 安装阶段。
+
+### 症状与触发条件
+
+Windows dual preview 在下载 Flutter 3.41.7 的 ZIP 后退出，无法运行预览构建和 IPC 测试。未影响已安装的客户端。
+
+### 根因与证据
+
+[首次运行](https://github.com/LumiaBlack51/twodrive/actions/runs/48944984319/job/150538549943) 和[仅重跑失败任务](https://github.com/LumiaBlack51/twodrive/actions/runs/48944984319/job/150539606114) 均报告 `setup.sh: line 54: unzip: command not found`，退出码 127。该版本 flutter-action 在 Git Bash 中调用 unzip。桌面任务也用这个安装器，已缓存的 SDK 可能跳过解压。
+
+### 解决办法与恢复操作
+
+Windows 预览和桌面工作流在安装 Flutter 前检查 unzip，仅在缺失时用运行器的 Chocolatey 安装。在相同 shell 中实际解压一个临时 ZIP 并比对内容。不调整 Flutter 版本、跳过测试或更改本机环境。
+
+### 验证结果与边界
+
+两份工作流已检查调用顺序。本地 Bash 语法、实际 ZIP 提取和模拟安装器的缺命令分支通过。Windows 安装与完整构建结果以该 PR 最新运行记录为准。
+
+### 防复发措施与交付记录
+
+保留 [解压回归](../scripts/ensure-windows-unzip.sh)，即使 SDK 命中缓存也要执行。随 [PR #106](https://github.com/LumiaBlack51/twodrive/pull/106) 提交，修复提交哈希待补充，未发布。
+
 ## TD-20261212-01：Linux Development 部分挂载依赖 rclone VFS
 
 - 日期与环境：2026-12-12，Development 0.3.4，dev 868fa80。状态：已完成本地迁移，隔离验证通过。
@@ -36,7 +61,7 @@ Linux 桌面 CI 使用不存在的 rclone 路径验证只读配对，显式运�
 
 ### 交付记录
 
-本地工作分支 `codex/dev-provider-fuse`，提交哈希待补充。尚未合入或发布。
+[PR #106](https://github.com/LumiaBlack51/twodrive/pull/106) 的 [fd8f92c](https://github.com/LumiaBlack51/twodrive/commit/fd8f92c0dc7d778d461768572c0c85b6cd76a71d)，尚未合入或发布。
 
 ## TD-20261212-02：索引挂载开发版保存时阻塞无关目录
 
@@ -69,7 +94,7 @@ Linux 桌面 CI 使用不存在的 rclone 路径验证只读配对，显式运�
 
 ### 交付记录
 
-与 TD-20261212-01 同批，提交哈希及发布待补充。
+与 TD-20261212-01 同批，见 [PR #106](https://github.com/LumiaBlack51/twodrive/pull/106) 的 fd8f92c，尚未发布。
 
 ## TD-20261126-02：同步排除规则操作按钮错位
 

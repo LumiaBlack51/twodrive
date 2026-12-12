@@ -4,6 +4,7 @@ on:
     branches: [dev]
   pull_request:
     paths:
+      - 'scripts/ensure-windows-unzip.sh'
       - 'apps/dav/**'
       - 'experiments/twodrive-dev/**'
       - 'experiments/windows-cfapi/**'
@@ -178,6 +179,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: experiments/twodrive-dev -> target
+      - name: Verify Windows Flutter archive extraction
+        shell: bash
+        run: bash scripts/ensure-windows-unzip.sh
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: '3.41.8'
