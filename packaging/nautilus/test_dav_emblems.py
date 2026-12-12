@@ -78,6 +78,23 @@ class DavEmblemTests(unittest.TestCase):
         self.assertEqual(len(set(keys)), 4)
         self.assertIsNone(ext.dav_path(self.profiles[0]["mount_path"] + "-other/a", self.profiles))
 
+    def test_indexed_fuse_requires_current_source_binding_and_target(self):
+        for kind in ("baidu", "icloud", "peer"):
+            p = self.profile(kind, kind)
+            source = "twodrive-native-disposable"
+            self.mounts[p["mount_path"]] = ("fuse", source)
+            key = ext.dav_key(p, "/item")
+            owner = self.state / f"mount-{kind}/linux-readonly/native-owner.json"
+            owner.parent.mkdir(parents=True)
+            identity = {"source": source, "binding": f"binding-{kind}", "path": p["mount_path"]}
+            controls = set()
+            owner.write_text(json.dumps(identity))
+            self.assertEqual(ext.dav_states_for([key], controls=controls)[key], "online_only")
+            self.assertFalse(controls)
+            for field in identity:
+                owner.write_text(json.dumps({**identity, field: "other"}))
+                self.assertEqual(ext.dav_states_for([key])[key], "unknown")
+
     def test_shortcut_into_dav_mount(self):
         p = self.profile("baidu", "baidu")
         shortcut = self.root / "shortcut"

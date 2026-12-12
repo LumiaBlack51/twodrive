@@ -34,6 +34,7 @@ def alive(pid):
 
 def run(args):
     assert sys.platform=='linux' and Path('/dev/fuse').exists(),'Requires actual Linux /dev/fuse'
+    os.environ["TWODRIVE_RCLONE_BIN"]="/nonexistent/no-rclone"
     checks={};servers=[];engine=None;mounts=[]
     name='你好 #%.bin'
     payloads={'a':bytes(range(251))*8500,'b':b'account-b\x00\xff'*719}
@@ -64,8 +65,27 @@ def run(args):
                 public=next(p for p in engine.call('profiles')['profiles'] if p['id']==account)
                 owners[account]={'profile':account,'revision':public['revision']}
             engine.call('connect',{'id':'a'})
+            # Model a prior VFS edit for exactly this account. Migration must
+            # stop before the new worker can reset its observations.
+            state=root/'client'
+            binding=json.loads((state/'session-a.json').read_text())['binding']
+            account=state/'mount-a/linux-accounts'/hashlib.sha256(binding.encode()).hexdigest()
+            meta=account/'vfs/vfsMeta/synthetic/edit'
+            data=account/'vfs/vfs/synthetic/edit'
+            for item in (meta,data):item.parent.mkdir(parents=True)
+            meta.write_text('{"Dirty":true}')
+            data.write_bytes(b'pending')
+            error=engine.call('mount',owners['a'],failure=True)
+            assert '旧挂载' in error and not mounted(mounts[0])
+            assert data.read_bytes()==b'pending' and json.loads(meta.read_text())['Dirty']
+            meta.write_text('{"Dirty":false}')
+            checks['dirty_legacy_vfs_refused_and_preserved']=True
             engine.call('mount',owners['a'],timeout=90)
             assert mounted(mounts[0])
+            line=next(row for row in Path('/proc/self/mountinfo').read_text().splitlines()
+                      if row.split()[4]==str(mounts[0]))
+            assert ' - fuse twodrive-native-' in line
+            checks['twodrive_fuse_without_rclone']=True
             preflight=engine.call('local_preflight',{'schema_version':1,'source_path':str(mounts[0]/name),'source_kind':'ordinary_directory'})
             assert preflight['decision']=='unsupported_virtual_mount' and preflight['content_read'] is False
             assert (mounts[0]/name).read_bytes()==payloads['a']
@@ -145,7 +165,9 @@ def run(args):
             components=[]
             for pid in children(engine.process.pid):
                 try:
-                    if b'rcd' in Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0'):components.append(pid)
+                    args_list=Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0')
+                    assert b'rcd' not in args_list
+                    if b'--mount-worker' in args_list:components.append(pid)
                 except OSError:pass
             assert len(components)==1
             os.kill(components[0],signal.SIGKILL)

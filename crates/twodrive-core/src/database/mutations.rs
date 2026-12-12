@@ -153,6 +153,35 @@ impl Database {
         )?)
     }
 
+    /// Promote an excluded, detached file without publishing an uploadable
+    /// generation until the last current writer has closed.
+    pub fn promote_open_local_file(
+        &self,
+        record: &FileRecord,
+        new_path: &str,
+    ) -> anyhow::Result<()> {
+        let path = normalize_cloud_path(new_path);
+        let cache = record
+            .cache_path
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing open local cache"))?;
+        anyhow::ensure!(
+            !self.excludes_file_name(&cloud_name(&path)),
+            "destination remains excluded"
+        );
+        let changed = self.connect()?.execute(
+            "UPDATE files SET path=?1, parent_path=?2, name=?3, pin_inheritance_blocked=0, state='writing'
+             WHERE remote_id=?4 AND path=?5 AND state='local_only' AND cloud_remote_id IS NULL
+               AND is_dir=0 AND cache_path=?6 AND etag=?7 AND size=?8 AND modified_unix=?9",
+            params![
+                path, parent_cloud_path(&path), cloud_name(&path), record.metadata.remote_id,
+                record.metadata.path, cache.to_string_lossy(), record.metadata.etag,
+                record.metadata.size as i64, record.metadata.modified_unix,
+            ])?;
+        anyhow::ensure!(changed == 1, "local file changed before promotion");
+        self.recompute_pin_inheritance()
+    }
+
     pub fn move_subtree_and_queue(&self, local_id: &str, new_path: &str) -> anyhow::Result<()> {
         let record = self
             .get_by_remote_id(local_id)?

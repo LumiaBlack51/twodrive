@@ -703,6 +703,22 @@ fn excluded_backup_does_not_block_new_original_save_across_retries_and_restart()
             OsStr::new("promoted-backup.txt"),
         )
         .unwrap();
+    // A newly eligible detached backup still has an open writer. Even a
+    // complete recovery scan must not create an intermediate cloud object.
+    recover_dirty_uploads(&db, backend.as_ref()).unwrap();
+    assert_eq!(
+        db.get_by_path("/promoted-backup.txt")
+            .unwrap()
+            .unwrap()
+            .state,
+        FileState::Writing
+    );
+    assert!(
+        backend
+            .get_metadata_by_path("/promoted-backup.txt")
+            .unwrap()
+            .is_none()
+    );
     test.fs.begin_handle_write(backup_promote_fh).unwrap();
     write_slice(
         &test.fs.write_handles[&backup_promote_fh].cache_path,

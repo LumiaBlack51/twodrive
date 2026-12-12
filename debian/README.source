@@ -44,7 +44,7 @@ DAV desktop test package
 ------------------------
 
 Use an amd64 Linux desktop bundle assembled from the same Git checkout, with
-the Flutter runtime, native executables and pinned rclone component present.
+the Flutter runtime and native executables. Linux uses the built-in iCloud provider and TwoDrive FUSE.
 With debhelper 13 and dpkg-dev installed, run:
 
     bash scripts/build-dav-deb.sh /path/to/bundle

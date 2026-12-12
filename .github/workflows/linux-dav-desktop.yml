@@ -4,6 +4,7 @@ on:
     branches: [dev]
   pull_request:
     paths:
+      - 'scripts/ensure-windows-unzip.sh'
       - 'apps/dav/**'
       - 'experiments/twodrive-dev/**'
       - 'experiments/windows-cfapi/**'
@@ -41,6 +42,7 @@ on:
       - 'scripts/test-desktop-startup.py'
       - 'scripts/test-windows-readonly-mount.py'
       - 'scripts/test-windows-editable-mount.py'
+      - 'scripts/test-linux-readonly-mount.py'
       - 'scripts/test-linux-locked-mount.py'
       - 'scripts/test-desktop-sharing.py'
       - 'scripts/test_engine_fixture.py'
@@ -94,12 +96,10 @@ jobs:
           python3 scripts/test-provider-old-paths.py
           cargo test --locked --features mount
           cargo build --locked --release --features mount --bins
-      - name: Pinned iCloud supporting component
+      - name: Native iCloud authentication and Linux FUSE with synthetic Drive
         run: |
           python3 -m unittest discover -s scripts -p test_icloud_validation_guard.py
-          python3 scripts/install-rclone-component.py --platform linux-amd64 --destination dist/rclone
-          TWODRIVE_TEST_RCLONE="$PWD/dist/rclone/rclone" cargo test --manifest-path experiments/twodrive-dev/Cargo.toml --locked --features mount rclone_drive:: -- --ignored
-          TWODRIVE_TEST_RCLONE="$PWD/dist/rclone/rclone" cargo test --manifest-path experiments/twodrive-dev/Cargo.toml --locked --features mount readonly_mount::tests::official_rclone_reads_the_private_provider_bridge -- --ignored
+          TWODRIVE_RCLONE_BIN=/nonexistent/no-rclone cargo test --manifest-path experiments/twodrive-dev/Cargo.toml --locked --features mount --lib icloud:: -- --include-ignored
       - name: Desktop IPC and WebDAV operations
         run: |
           python3 -m unittest discover -s scripts -p 'test_*.py'
@@ -109,12 +109,12 @@ jobs:
           python3 scripts/test-desktop-startup.py --engine "$PWD/experiments/twodrive-dev/target/release/twodrive-dav-engine" --peer "$PWD/experiments/twodrive-dev/target/release/twodrive-dev"
           python3 scripts/test-storage-connections.py --engine "$PWD/experiments/twodrive-dev/target/release/twodrive-dav-engine" --peer "$PWD/experiments/twodrive-dev/target/release/twodrive-dev"
           python3 scripts/test-desktop-sharing.py --engine "$PWD/experiments/twodrive-dev/target/release/twodrive-dav-engine" --peer "$PWD/experiments/twodrive-dev/target/release/twodrive-dev"
-      - name: Linux Provider bridge FUSE and retained-account ownership
+      - name: Linux indexed TwoDrive FUSE and retained-account ownership
         run: |
-          TWODRIVE_RCLONE_BIN="$PWD/dist/rclone/rclone" python3 scripts/test-linux-readonly-mount.py --engine "$PWD/experiments/twodrive-dev/target/release/twodrive-dav-engine" --peer "$PWD/experiments/twodrive-dev/target/release/twodrive-dev"
-          TWODRIVE_RCLONE_BIN="$PWD/dist/rclone/rclone" python3 scripts/test-desktop-startup.py --native --engine "$PWD/experiments/twodrive-dev/target/release/twodrive-dav-engine" --peer "$PWD/experiments/twodrive-dev/target/release/twodrive-dev"
-          TWODRIVE_TEST_RCLONE="$PWD/dist/rclone/rclone" cargo test --manifest-path experiments/twodrive-dev/Cargo.toml --locked --features mount --test bridge_fuse_linux -- --ignored
-          TWODRIVE_TEST_RCLONE="$PWD/dist/rclone/rclone" cargo test --manifest-path experiments/twodrive-dev/Cargo.toml --locked --features mount --lib native_statfs_and_gio_return_while_cloud_quota_is_stalled -- --ignored
+          python3 scripts/test-linux-readonly-mount.py --engine "$PWD/experiments/twodrive-dev/target/release/twodrive-dav-engine" --peer "$PWD/experiments/twodrive-dev/target/release/twodrive-dev"
+          python3 scripts/test-desktop-startup.py --native --engine "$PWD/experiments/twodrive-dev/target/release/twodrive-dav-engine" --peer "$PWD/experiments/twodrive-dev/target/release/twodrive-dev"
+          cargo test --manifest-path experiments/twodrive-dev/Cargo.toml --locked --features mount --test bridge_fuse_linux -- --ignored
+          cargo test --manifest-path experiments/twodrive-dev/Cargo.toml --locked --features mount --lib native_statfs_and_gio_return_while_cloud_quota_is_stalled -- --ignored
       - name: Linux locked startup and pending-write recovery through FUSE
         run: python3 scripts/test-linux-locked-mount.py --engine "$PWD/experiments/twodrive-dev/target/release/twodrive-dav-engine" --peer "$PWD/experiments/twodrive-dev/target/release/twodrive-dev" --report linux-locked-mount.json
       - name: Verify bulk pin isolation and automatic retry
@@ -141,7 +141,7 @@ jobs:
       - name: Assemble portable directory
         run: |
           cp experiments/twodrive-dev/target/release/twodrive-dev experiments/twodrive-dev/target/release/twodrive-dav-engine experiments/twodrive-dev/target/release/twodrive-provider-login apps/dav/build/linux/x64/release/bundle/
-          cp dist/rclone/* apps/dav/build/linux/x64/release/bundle/
+          test ! -e apps/dav/build/linux/x64/release/bundle/rclone
           cp -r packaging/gnome-tray-anchor apps/dav/build/linux/x64/release/bundle/
           cp packaging/nautilus/twodrive_nautilus.py apps/dav/build/linux/x64/release/bundle/twodrive_dav_nautilus.py
           cp -r packaging/icons/hicolor/scalable/emblems apps/dav/build/linux/x64/release/bundle/
@@ -177,6 +177,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: experiments/twodrive-dev -> target
+      - name: Verify Windows Flutter archive extraction
+        shell: bash
+        run: bash scripts/ensure-windows-unzip.sh
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: '3.41.8'
@@ -221,7 +224,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/test-desktop-sharing.py --engine experiments/twodrive-dev/target/release/twodrive-dav-engine.exe --peer experiments/twodrive-dev/target/release/twodrive-dev.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Pinned iCloud supporting component
+      - name: Native iCloud provider and Windows WinFsp bridge
         run: |
           python scripts/install-rclone-component.py --platform windows-amd64 --destination dist/rclone
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -233,7 +236,7 @@ jobs:
           python -m unittest discover -s scripts -p test_provider_login_console.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:TWODRIVE_TEST_RCLONE = (Resolve-Path dist/rclone/rclone.exe).Path
-          cargo test --manifest-path experiments/twodrive-dev/Cargo.toml --locked --features native-local-fixture rclone_drive:: -- --ignored
+          cargo test --manifest-path experiments/twodrive-dev/Cargo.toml --locked --features native-local-fixture --lib icloud::
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --manifest-path experiments/twodrive-dev/Cargo.toml --locked --features native-local-fixture readonly_mount::tests::official_rclone_reads_the_private_provider_bridge -- --ignored
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

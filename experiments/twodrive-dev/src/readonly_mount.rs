@@ -547,6 +547,28 @@ impl RemoteFs {
             return self.fetch_directory(path);
         }
     }
+    fn with_local_entries(
+        &self,
+        path: &str,
+        entries: &BTreeMap<String, MetadataEntry>,
+    ) -> FsResult<BTreeMap<String, MetadataEntry>> {
+        let mut entries = entries.clone();
+        if let Some(writer) = &self.0.writer {
+            for hidden in writer
+                .editor_hidden()
+                .map_err(|_| FsError::GeneralFailure)?
+            {
+                entries.remove(&hidden);
+            }
+            for local in writer
+                .editor_entries(path)
+                .map_err(|_| FsError::GeneralFailure)?
+            {
+                entries.insert(local.path.clone(), local);
+            }
+        }
+        Ok(entries)
+    }
     fn materialize(&self, entry: MetadataEntry) -> anyhow::Result<Arc<Cached>> {
         if let Some(writer) = &self.0.writer
             && let Some((current, mut source)) = writer.excluded_file(&entry.path)?
@@ -805,21 +827,7 @@ impl DavFileSystem for RemoteFs {
                 Some(entries) => entries,
                 None => self.directory_snapshot(&path)?,
             };
-            let mut entries = (*entries).clone();
-            if let Some(writer) = &self.0.writer {
-                for hidden in writer
-                    .editor_hidden()
-                    .map_err(|_| FsError::GeneralFailure)?
-                {
-                    entries.remove(&hidden);
-                }
-                for local in writer
-                    .editor_entries(&path)
-                    .map_err(|_| FsError::GeneralFailure)?
-                {
-                    entries.insert(local.path.clone(), local);
-                }
-            }
+            let entries = self.with_local_entries(&path, &entries)?;
             let result: Vec<FsResult<Box<dyn DavDirEntry>>> = entries
                 .into_values()
                 .map(|entry| Ok(Box::new(Entry(Meta(entry))) as _))
@@ -900,13 +908,120 @@ async fn handle_read(
     LIVE_READ_METADATA.scope(RefCell::default(), response).await
 }
 
+// Both Windows WebDAV and Linux FUSE consume the same verified directory
+// and content snapshots. Only the Windows frontend needs a loopback listener.
+struct MountIndex {
+    fs: RemoteFs,
+    refresh_thread: Option<thread::JoinHandle<()>>,
+    quota_thread: Option<thread::JoinHandle<()>>,
+}
+impl MountIndex {
+    fn new(
+        backend: Backend,
+        cache_parent: &Path,
+        writer: Option<Arc<crate::mount_write::Writer>>,
+        retain_directories: bool,
+    ) -> anyhow::Result<Self> {
+        let directory = tempfile::Builder::new()
+            .prefix("readonly-mount-")
+            .tempdir_in(cache_parent)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut directories = DirectoryCache {
+            retain_directories,
+            ..DirectoryCache::default()
+        };
+        if let Some((checked, entries)) = backend
+            .initial_directory_listing()
+            .filter(|(checked, _)| checked.elapsed() < DIRECTORY_MAX_AGE)
+        {
+            let entries = RemoteFs::validated_entries("/", entries)
+                .map_err(|_| anyhow::anyhow!("invalid initial directory listing"))?;
+            if let Some(writer) = &writer {
+                writer.observe_many(&entries.values().cloned().collect::<Vec<_>>())?;
+            }
+            RemoteFs::remember(&mut directories, "/".into(), entries);
+            directories.samples.front_mut().unwrap().checked = checked;
+            directories.samples.front_mut().unwrap().attempted = checked;
+        }
+        let (send, receive) = mpsc::sync_channel(1);
+        let (quota_send, quota_receive) = mpsc::sync_channel(1);
+        let fs = RemoteFs(Arc::new(Inner {
+            backend,
+            writer: writer.clone(),
+            cache: Mutex::default(),
+            downloads: Mutex::default(),
+            quota: Mutex::default(),
+            quota_refresh: quota_send,
+            directories: Mutex::new(directories),
+            directory_ready: Condvar::new(),
+            refresh: send,
+            directory,
+            stop: stop.clone(),
+        }));
+        if let Some(writer) = &writer {
+            let weak = Arc::downgrade(&fs.0);
+            writer.start_editor_worker(
+                stop.clone(),
+                Arc::new(move |path, id, etag| {
+                    if let Some(inner) = weak.upgrade() {
+                        RemoteFs(inner).forget_editor_lock(path, id, etag)?;
+                    }
+                    Ok(())
+                }),
+            );
+        }
+        let refresh_fs = fs.clone();
+        let refresh_thread = thread::spawn(move || {
+            while !refresh_fs.0.stop.load(Ordering::Relaxed) {
+                if let Ok(path) = receive.recv_timeout(Duration::from_millis(50)) {
+                    let _ = refresh_fs.fetch_directory(&path);
+                }
+            }
+        });
+        let quota_fs = fs.clone();
+        let quota_thread = thread::spawn(move || {
+            while !quota_fs.0.stop.load(Ordering::Relaxed) {
+                if quota_receive
+                    .recv_timeout(Duration::from_millis(50))
+                    .is_ok()
+                {
+                    quota_fs.refresh_quota();
+                }
+            }
+        });
+        // Warm asynchronously so the usual first native Statfs can report
+        // capacity, while a slow/unavailable provider never delays mounting.
+        let _ = fs.quota_snapshot();
+        Ok(Self {
+            fs,
+            refresh_thread: Some(refresh_thread),
+            quota_thread: Some(quota_thread),
+        })
+    }
+}
+impl Drop for MountIndex {
+    fn drop(&mut self) {
+        self.fs.0.stop.store(true, Ordering::Relaxed);
+        for thread in [self.quota_thread.take(), self.refresh_thread.take()]
+            .into_iter()
+            .flatten()
+        {
+            let _ = thread.join();
+        }
+    }
+}
+#[cfg(all(target_os = "linux", feature = "mount"))]
+#[path = "indexed_mount.rs"]
+mod indexed_mount;
+#[cfg(all(target_os = "linux", feature = "mount"))]
+pub use indexed_mount::mount_indexed;
+
 pub struct Bridge {
     pub address: SocketAddr,
     pub token: String,
     stop: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
-    refresh_thread: Option<thread::JoinHandle<()>>,
-    quota_thread: Option<thread::JoinHandle<()>>,
+    _index: MountIndex,
     #[cfg(test)]
     fs: RemoteFs,
 }
@@ -968,54 +1083,9 @@ impl Bridge {
         writer: Option<Arc<crate::mount_write::Writer>>,
         retain_directories: bool,
     ) -> anyhow::Result<Self> {
-        let directory = tempfile::Builder::new()
-            .prefix("readonly-mount-")
-            .tempdir_in(cache_parent)?;
-        let stop = Arc::new(AtomicBool::new(false));
-        let mut directories = DirectoryCache {
-            retain_directories,
-            ..DirectoryCache::default()
-        };
-        if let Some((checked, entries)) = backend
-            .initial_directory_listing()
-            .filter(|(checked, _)| checked.elapsed() < DIRECTORY_MAX_AGE)
-        {
-            let entries = RemoteFs::validated_entries("/", entries)
-                .map_err(|_| anyhow::anyhow!("invalid initial directory listing"))?;
-            if let Some(writer) = &writer {
-                writer.observe_many(&entries.values().cloned().collect::<Vec<_>>())?;
-            }
-            RemoteFs::remember(&mut directories, "/".into(), entries);
-            directories.samples.front_mut().unwrap().checked = checked;
-            directories.samples.front_mut().unwrap().attempted = checked;
-        }
-        let (send, receive) = mpsc::sync_channel(1);
-        let (quota_send, quota_receive) = mpsc::sync_channel(1);
-        let fs = RemoteFs(Arc::new(Inner {
-            backend,
-            writer: writer.clone(),
-            cache: Mutex::default(),
-            downloads: Mutex::default(),
-            quota: Mutex::default(),
-            quota_refresh: quota_send,
-            directories: Mutex::new(directories),
-            directory_ready: Condvar::new(),
-            refresh: send,
-            directory,
-            stop: stop.clone(),
-        }));
-        if let Some(writer) = &writer {
-            let weak = Arc::downgrade(&fs.0);
-            writer.start_editor_worker(
-                stop.clone(),
-                Arc::new(move |path, id, etag| {
-                    if let Some(inner) = weak.upgrade() {
-                        RemoteFs(inner).forget_editor_lock(path, id, etag)?;
-                    }
-                    Ok(())
-                }),
-            );
-        }
+        let index = MountIndex::new(backend, cache_parent, writer.clone(), retain_directories)?;
+        let fs = index.fs.clone();
+        let stop = fs.0.stop.clone();
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         let address = listener.local_addr()?;
         listener.set_nonblocking(true)?;
@@ -1026,28 +1096,6 @@ impl Bridge {
             .worker_threads(2)
             .enable_all()
             .build()?;
-        let refresh_fs = fs.clone();
-        let refresh_thread = thread::spawn(move || {
-            while !refresh_fs.0.stop.load(Ordering::Relaxed) {
-                if let Ok(path) = receive.recv_timeout(Duration::from_millis(50)) {
-                    let _ = refresh_fs.fetch_directory(&path);
-                }
-            }
-        });
-        let quota_fs = fs.clone();
-        let quota_thread = thread::spawn(move || {
-            while !quota_fs.0.stop.load(Ordering::Relaxed) {
-                if quota_receive
-                    .recv_timeout(Duration::from_millis(50))
-                    .is_ok()
-                {
-                    quota_fs.refresh_quota();
-                }
-            }
-        });
-        // Warm asynchronously so the usual first native Statfs can report
-        // capacity, while a slow/unavailable provider never delays mounting.
-        let _ = fs.quota_snapshot();
         #[cfg(test)]
         let test_fs = fs.clone();
         let thread = thread::spawn(move || {
@@ -1165,8 +1213,7 @@ impl Bridge {
             token,
             stop,
             thread: Some(thread),
-            refresh_thread: Some(refresh_thread),
-            quota_thread: Some(quota_thread),
+            _index: index,
             #[cfg(test)]
             fs: test_fs,
         })
@@ -1175,12 +1222,6 @@ impl Bridge {
 impl Drop for Bridge {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(thread) = self.quota_thread.take() {
-            let _ = thread.join();
-        }
-        if let Some(thread) = self.refresh_thread.take() {
-            let _ = thread.join();
-        }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }

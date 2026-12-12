@@ -43,7 +43,7 @@ fn main() {
         None
     };
     let result =
-        twodrive_dev::state::State::new(args.state).and_then(twodrive_dev::rclone_drive::configure);
+        twodrive_dev::state::State::new(args.state).and_then(twodrive_dev::icloud::configure);
     let failed = result.is_err();
     if let Err(error) = result {
         eprintln!("登录未完成：{error}");

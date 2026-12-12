@@ -181,6 +181,22 @@ Ship protocol/auth/contract/UI/recovery regressions and clearly separate mock, i
 
 Windows 持久缓存以账号 binding 摘要隔离，重启前的版本声明持久化，不能将旧缓存重新绑定新账号。未完成原生写入阻止普通权限切换/卸载/退出；异常结束仍保留编辑及版本，重启不越过写入锁自动上传。恢复说明及本地验证范围见 [Windows 写入锁](windows-write-lock.md)。Linux FUSE 的既有条件上传约束没有放宽，本轮可编辑挂载适配与验证范围为 Windows。
 
+## Linux Development 挂载（2026-12-12，源码）
+
+所有支持挂载的 Linux 连接由 `twodrive-fs` 实现 FUSE。选择挂载方式时先检查 `mount` 能力和实际授权。SMB 仍仅允许浏览和下载。
+
+| 连接 | FUSE 实现 | 同步边界 |
+| --- | --- | --- |
+| OneDrive、Google Drive、WebDAV、可写配对设备 | `TwoDriveFs` | 保留 SQLite、离线固定、增量刷新与条件上传队列 |
+| iCloud Drive、百度网盘 | [IndexedFs](../crates/twodrive-fs/src/indexed.rs) | 适配器声明 `linux_mount_backend=indexed_fuse`，逐目录读取，按手动编辑合同写入，不开放自动备份 |
+| 只读配对设备 | `IndexedFs` | 同时使用内核只读挂载及无写入器的 Provider，配对传输自身的 DAV 网关不变 |
+
+[Linux 适配层](../experiments/twodrive-dev/src/indexed_mount.rs) 直接使用浅层索引、后台容量查询、实时版本校验和已验证的文件快照。显示索引不授权读写。读取缓存只在本次挂载内有效。普通保存写入账号隔离的私有恢复目录，`flush` 和 `fsync` 在上传确认后回复。失败保留本机内容，避免在关闭时重放不确定的上传。新建文件在提交时仍按仅创建处理。已打开的写入文件不接受第二个写入句柄，重命名不覆盖已有目标。排除文件和 iCloud 临时锁沿用各自的本机规则。两家网盘仍缺少服务端原子条件覆盖。
+
+启动前检查同一账号的旧 VFS 元数据，发现未上传或不可判定条目即停止。保留旧数据、版本记录及恢复目录，不自动重放。Linux 端不再使用 rclone VFS 或挂载用回环 WebDAV。[iCloud 原生适配器](icloud-drive.md) 负责认证、容量查询及文件访问。Windows 文件夹挂载继续使用 WinFsp 和 rclone。
+
+验证见 [TD-20261212-01](incidents.md#td-20261212-01linux-development-部分挂载依赖-rclone-vfs)。下文的 Zorin 适配记录描述旧版本。
+
 ## Zorin 本机适配补充（2026-10-29）
 
 PR47 0346913 的写入锁、启动恢复和存储根隔离在本机Linux适配中保留。条件上传继续使用原Linux持久FUSE路径；仅支持手动编辑的提供者使用私有Provider桥与Linux FUSE组件，缓存置于身份隔离的linux-accounts中。默认启动锁定，只读显示缓存不作为编辑版本依据。实际合成FUSE验证和真实云端验证的区别见TD-20261029-32；不将iCloud/百度的手动版本核对宣传为服务端原子CAS。

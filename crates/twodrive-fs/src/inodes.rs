@@ -234,13 +234,15 @@ pub(crate) fn parent_ino_for_path(ino_by_path: &HashMap<String, u64>, path: &str
 }
 
 pub(crate) fn attr_for_record(ino: u64, record: &FileRecord) -> FileAttr {
-    let kind = file_type(&record.metadata);
-    let size = if record.metadata.is_dir {
-        0
-    } else {
-        record.metadata.size
-    };
-    let time = unix_time(record.metadata.modified_unix);
+    let mut attr = attr_for_metadata(ino, &record.metadata);
+    attr.perm = record.local_mode.unwrap_or(attr.perm);
+    attr
+}
+
+pub(crate) fn attr_for_metadata(ino: u64, entry: &MetadataEntry) -> FileAttr {
+    let kind = file_type(entry);
+    let size = if entry.is_dir { 0 } else { entry.size };
+    let time = unix_time(entry.modified_unix);
 
     FileAttr {
         ino,
@@ -251,10 +253,8 @@ pub(crate) fn attr_for_record(ino: u64, record: &FileRecord) -> FileAttr {
         ctime: time,
         crtime: time,
         kind,
-        perm: record
-            .local_mode
-            .unwrap_or(if record.metadata.is_dir { 0o755 } else { 0o644 }),
-        nlink: if record.metadata.is_dir { 2 } else { 1 },
+        perm: if entry.is_dir { 0o755 } else { 0o644 },
+        nlink: if entry.is_dir { 2 } else { 1 },
         uid: current_uid(),
         gid: current_gid(),
         rdev: 0,

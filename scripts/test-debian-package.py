@@ -7,7 +7,6 @@ import tarfile
 import io
 import hashlib
 import gzip
-import json
 import re
 
 
@@ -84,7 +83,7 @@ def verify_dav(package, bundle):
 
     runtime = 'usr/lib/twodrive-dav/'
     bundle_files = ('twodrive_dav', 'twodrive-dav-engine', 'twodrive-dev',
-                    'twodrive-provider-login', 'rclone', 'rclone-component.json',
+                    'twodrive-provider-login',
                     'lib/libapp.so', 'lib/libflutter_linux_gtk.so', 'data/icudtl.dat')
     remaining = {runtime + name: bundle / name for name in bundle_files}
     helper = bundle / 'rclone-mount'
@@ -108,6 +107,7 @@ def verify_dav(package, bundle):
                 assert not name.startswith(('home/', 'root/', 'usr/local/', 'etc/xdg/autostart/',
                                             'usr/lib/systemd/user/')), f'unexpected package entry: {name}'
                 assert not name.endswith(('tokens.json', 'profiles.json', '.sqlite3')), f'runtime state: {name}'
+                assert name not in (runtime + 'rclone', runtime + 'rclone-component.json'), 'unexpected legacy iCloud component'
                 compressed_license = name == license_name + '.gz'
                 if compressed_license:
                     name = license_name
@@ -128,10 +128,6 @@ def verify_dav(package, bundle):
         assert process.wait() == 0, 'cannot read DAV package payload'
     assert not (required or remaining), f'missing DAV payload: {sorted(required | remaining.keys())}'
 
-    component = json.loads((bundle / 'rclone-component.json').read_text())
-    with (bundle / 'rclone').open('rb') as stream:
-        assert component['platform'] == 'linux-amd64'
-        assert component['executable_sha256'] == hashlib.file_digest(stream, 'sha256').hexdigest()
     control = subprocess.check_output(['dpkg-deb', '--ctrl-tarfile', str(package)])
     with tarfile.open(fileobj=io.BytesIO(control)) as stream:
         assert not {'preinst', 'postinst', 'prerm', 'postrm', 'conffiles'} & {

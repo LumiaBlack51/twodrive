@@ -8,6 +8,8 @@ mod conflicts;
 #[cfg(unix)]
 mod filesystem;
 mod hydration;
+#[cfg(target_os = "linux")]
+pub mod indexed;
 #[cfg(unix)]
 mod inodes;
 mod locks;

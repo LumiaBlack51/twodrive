@@ -69,7 +69,7 @@ impl CreationTimes {
     }
 }
 
-impl RcloneDrive {
+impl ICloudDrive {
     pub(super) fn with_created_time(
         &self,
         mut entry: MetadataEntry,
@@ -82,7 +82,7 @@ impl RcloneDrive {
             .ok()
             .flatten();
         entry.created_unix = when;
-        // Rclone's default directory time is 2000-01-01 when Apple omits it.
+        // Older providers can report 2000-01-01 when Apple omits a time.
         // A timestamp observed at our own successful create is preferable for
         // those new objects; existing unknown dates are not rewritten to now.
         if entry.is_dir

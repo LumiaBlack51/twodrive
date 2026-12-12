@@ -2,8 +2,6 @@ bundle/twodrive_dav usr/lib/twodrive-dav
 bundle/twodrive-dav-engine usr/lib/twodrive-dav
 bundle/twodrive-dev usr/lib/twodrive-dav
 bundle/twodrive-provider-login usr/lib/twodrive-dav
-bundle/rclone usr/lib/twodrive-dav
-bundle/rclone-component.json usr/lib/twodrive-dav
 bundle/lib usr/lib/twodrive-dav
 bundle/data usr/lib/twodrive-dav
 dav-assets/twodrive-dav usr/bin
