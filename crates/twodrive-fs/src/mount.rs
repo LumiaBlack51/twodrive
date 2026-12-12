@@ -3,6 +3,7 @@ use std::fs::{self};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self};
 use std::thread::{self};
 use std::time::Duration;
@@ -10,7 +11,7 @@ use twodrive_backend::{CloudBackend, GraphBackend, MockBackend};
 use twodrive_core::{AppPaths, Config, Database};
 
 use crate::filesystem::TwoDriveFs;
-use crate::metadata::{sync_delta_metadata, sync_metadata};
+use crate::metadata::{sync_delta_checked, sync_metadata};
 use crate::recovery::{enqueue_recovery, recover_interrupted_writes};
 
 pub fn mount_mock(paths: AppPaths) -> anyhow::Result<()> {
@@ -107,13 +108,22 @@ fn mount_backend_with_retention<B: CloudBackend>(
             }
         }
     });
+    let stopping = Arc::new(AtomicBool::new(false));
+    let stop_check = Arc::clone(&stopping);
     let recovery = thread::spawn(move || {
         loop {
             // Replay via the normal workers so recovery and new saves share item locks.
             if let Err(err) = enqueue_recovery(&recovery_db, &sender) {
                 eprintln!("twodrive: recovery scan failed: {err:#}");
             }
-            if let Err(err) = sync_delta_metadata(&recovery_db, recovery_backend.as_ref()) {
+            let result = sync_delta_checked(&recovery_db, recovery_backend.as_ref(), &mut || {
+                anyhow::ensure!(!stop_check.load(Ordering::Relaxed), "delta_cancelled");
+                Ok(())
+            });
+            if stop_check.load(Ordering::Relaxed) {
+                break;
+            }
+            if let Err(err) = result {
                 eprintln!("twodrive: metadata refresh deferred: {err:#}");
             }
             if let Err(err) = maintain_cache(&recovery_db, &recovery_cache, retain_seconds) {
@@ -130,6 +140,7 @@ fn mount_backend_with_retention<B: CloudBackend>(
         MountOption::DefaultPermissions,
     ];
     let result = fuser::mount2(fs, &mount_dir, &options);
+    stopping.store(true, Ordering::Relaxed);
     let _ = stop_tx.send(());
     let _ = timer_stop.send(());
     let _ = timer.join();
