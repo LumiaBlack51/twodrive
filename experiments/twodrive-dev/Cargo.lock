@@ -3840,7 +3840,7 @@ dependencies = [
 
 [[package]]
 name = "twodrive-dev"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3895,6 +3895,8 @@ dependencies = [
  "fuser",
  "libc",
  "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
  "twodrive-backend",
  "twodrive-core",
 ]

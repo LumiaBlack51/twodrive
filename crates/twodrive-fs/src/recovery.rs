@@ -12,6 +12,7 @@ use twodrive_core::{
 use crate::activity::ActivityGuard;
 use crate::cache_io::has_existing_cache;
 use crate::conflicts::{preserve_conflict_copy, record_upload_etag, record_upload_remote_id};
+use crate::create_upload::{CreateClaim, NameCollision, UploadReceipt};
 use crate::locks::item_sync_lock;
 use crate::upload_queue::{UploadCommand, UploadQueue};
 
@@ -128,6 +129,7 @@ pub fn recover_dirty_record<B: CloudBackend>(
         };
     }
 
+    let mut occupied = None;
     // A backup-style save moves the old local record before its cloud move
     // finishes. Uploading by path now would reuse that old cloud identity;
     // deleting the backup would subsequently delete the newly saved file.
@@ -149,6 +151,8 @@ pub fn recover_dirty_record<B: CloudBackend>(
                 return Ok(false);
             };
             record = adopted;
+        } else {
+            occupied = Some(remote);
         }
     }
 
@@ -162,23 +166,38 @@ pub fn recover_dirty_record<B: CloudBackend>(
         &record.metadata.name,
         Some(record.metadata.size),
     );
-    let uploaded_result = backend.upload_file_with_version(
-        &record.metadata.path,
-        &cache_path,
-        record_upload_remote_id(&record),
-        record_upload_etag(&record).as_deref(),
-        &mut |done, total| {
-            activity.set_progress(done, Some(total));
-            on_progress(done, total)
-        },
-    );
+    let mut send = |source: &Path| {
+        backend.upload_file_with_version(
+            &record.metadata.path,
+            source,
+            record_upload_remote_id(&record),
+            record_upload_etag(&record).as_deref(),
+            &mut |done, total| {
+                activity.set_progress(done, Some(total));
+                on_progress(done, total)
+            },
+        )
+    };
+    let uploaded_result = if record.cloud_remote_id.is_none() {
+        CreateClaim {
+            db,
+            local_id: &record.metadata.remote_id,
+            path: &record.metadata.path,
+            cache: &cache_path,
+            deleting: false,
+        }
+        .upload(backend, &cache_guard, occupied, send)
+    } else {
+        send(&cache_path).map(UploadReceipt::Provider)
+    };
     drop(activity);
     match uploaded_result {
-        Ok(uploaded) => {
+        Ok(receipt) => {
+            let (uploaded, confirmed) = receipt.into_parts();
             let _commit_guard = upload_commit_lock()
                 .lock()
                 .map_err(|_| anyhow::anyhow!("upload commit lock is poisoned"))?;
-            if db.complete_deleted_upload(&record.metadata.remote_id, &uploaded)? {
+            if confirmed && db.complete_deleted_upload(&record.metadata.remote_id, &uploaded)? {
                 return Ok(true);
             }
             let committed = match db.commit_uploaded(
@@ -189,13 +208,17 @@ pub fn recover_dirty_record<B: CloudBackend>(
             ) {
                 Ok(committed) => committed,
                 Err(err) => {
-                    if !db.complete_deleted_upload(&record.metadata.remote_id, &uploaded)? {
+                    if confirmed
+                        && !db.complete_deleted_upload(&record.metadata.remote_id, &uploaded)?
+                    {
                         db.queue_remote_delete(&uploaded.remote_id, &record.metadata.path)?;
                     }
                     return Err(err);
                 }
             };
-            if committed.cloud_remote_id.as_deref() != Some(uploaded.remote_id.as_str()) {
+            if confirmed
+                && committed.cloud_remote_id.as_deref() != Some(uploaded.remote_id.as_str())
+            {
                 db.queue_remote_delete(&uploaded.remote_id, &record.metadata.path)?;
             }
             drop(cache_guard);
@@ -221,7 +244,7 @@ pub fn recover_dirty_record<B: CloudBackend>(
                 } else {
                     false
                 };
-            if backend.is_conflict_error(&err) || missing_target {
+            if err.is::<NameCollision>() || backend.is_conflict_error(&err) || missing_target {
                 if !db.mark_upload_conflict(&record)? {
                     return Ok(false);
                 }
@@ -353,22 +376,26 @@ pub(crate) fn recover_pending_delete_id<B: CloudBackend>(
         if let Some(upload_path) = &delete.upload_path
             && delete.upload_target_id.is_none()
         {
-            // After a lost acknowledgement/restart an unbound upload may already
-            // exist remotely. Finish/resume that claimed generation to obtain its ID.
+            // A lost acknowledgement is ambiguous even if a lookup returns the
+            // expected bytes. Only a confirmed create can settle this deletion.
             // Same-path uploads stay blocked until this tombstone is retired.
             let source = delete.upload_cache_path.as_ref().ok_or_else(|| {
                 anyhow::anyhow!("interrupted deleted upload has no retained cache")
             })?;
-            let uploaded = backend.upload_file_with_version(
-                upload_path,
-                source,
-                None,
-                None,
-                &mut |_, _| Ok(()),
-            )?;
             let local_id = delete.local_id.as_deref().ok_or_else(|| {
                 anyhow::anyhow!("interrupted deleted upload has no local identity")
             })?;
+            let receipt = CreateClaim {
+                db,
+                local_id,
+                path: upload_path,
+                cache: source,
+                deleting: true,
+            }
+            .upload_cache(backend, &mut |_, _| Ok(()))?;
+            let UploadReceipt::Provider(uploaded) = receipt else {
+                anyhow::bail!("cannot delete a reconciled cloud item");
+            };
             db.complete_deleted_upload(local_id, &uploaded)?;
             delete = db
                 .pending_delete_for_local_id(local_id)?
@@ -496,7 +523,9 @@ pub(crate) fn recover_interrupted_writes(db: &Database) -> anyhow::Result<()> {
         {
             db.mark_state(&record.metadata.remote_id, FileState::Dirty)?;
             db.mark_dirty_with_size(&record.metadata.remote_id, metadata.len())?;
-            if record.cloud_remote_id.is_some() {
+            // Ordinary content edits do not imply a rename. Real moves
+            // already have a durable job, even if a write was interrupted.
+            if record.state == FileState::LocalOnly && record.cloud_remote_id.is_some() {
                 db.move_subtree_and_queue(&record.metadata.remote_id, &record.metadata.path)?;
             }
         }

@@ -1282,6 +1282,9 @@ fn replacement_rejects_a_target_that_has_moved_without_changing_records() {
 fn replacement_rolls_back_source_deletion_when_target_update_is_ignored() {
     let test = TestDatabase::new("replacement-update-ignored");
     add_file(&test.db, "source", "/source");
+    let cache = test.root.join("source");
+    fs::write(&cache, b"edit").unwrap();
+    test.db.mark_cached("source", &cache).unwrap();
     add_file(&test.db, "target", "/target");
     test.db
         .move_subtree_and_queue("source", "/moved-source")

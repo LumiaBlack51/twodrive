@@ -7,6 +7,8 @@ edition.workspace = true
 anyhow.workspace = true
 libc.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+tempfile = "3"
 twodrive-backend.workspace = true
 twodrive-core.workspace = true
 

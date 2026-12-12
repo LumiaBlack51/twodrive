@@ -129,6 +129,16 @@ impl Database {
         ensure_column(
             &conn,
             "files",
+            "pending_delta_delete_id",
+            "ALTER TABLE files ADD COLUMN pending_delta_delete_id TEXT",
+        )?;
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_pending_delta_delete ON files(pending_delta_delete_id)
+             WHERE pending_delta_delete_id IS NOT NULL",
+        )?;
+        ensure_column(
+            &conn,
+            "files",
             "release_pending",
             "ALTER TABLE files ADD COLUMN release_pending INTEGER NOT NULL DEFAULT 0",
         )?;
@@ -145,6 +155,8 @@ impl Database {
             "ALTER TABLE files ADD COLUMN local_mode INTEGER",
         )?;
         for (table, column) in [
+            ("files", "upload_create_sha256"),
+            ("pending_deletes", "upload_create_sha256"),
             ("files", "upload_path"),
             ("files", "upload_target_id"),
             ("files", "upload_cache_path"),

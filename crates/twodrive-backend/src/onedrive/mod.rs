@@ -427,8 +427,14 @@ impl CloudBackend for GraphBackend {
 #[cfg(test)]
 mod tests;
 
-// Historical classification is deliberately unchanged, including wrapped errors.
+// Interpret structured Graph conflicts and retain legacy 412 message support.
 pub(crate) fn is_conflict_error(err: &anyhow::Error) -> bool {
+    if let Some(failure) = err.downcast_ref::<crate::diagnostics::RequestFailure>() {
+        return failure.operation == crate::diagnostics::RequestOperation::Graph
+            && (failure.status == 412
+                || (failure.status == 409
+                    && [failure.code, failure.inner_code].contains(&"nameAlreadyExists")));
+    }
     let text = err.to_string();
     text.contains("HTTP 412") || text.contains("Precondition Failed")
 }
@@ -476,7 +482,8 @@ impl GraphBackend {
         }) else {
             return Ok(None);
         };
-        if saved.source_digest.as_deref() != Some(upload::source_digest(source)?.as_str()) {
+        let mut contents = upload::UploadContents::inspect(source, size)?;
+        if saved.source_digest.as_deref() != Some(contents.digest.as_str()) {
             return Ok(None);
         }
         let Some(item) = self.get_metadata_by_path(path)? else {
@@ -495,8 +502,7 @@ impl GraphBackend {
             &self.client,
             &saved.upload_url,
             path,
-            source,
-            size,
+            &mut contents,
             offset,
             progress,
         )
@@ -517,8 +523,8 @@ impl GraphBackend {
         validate_graph_file_path(path)?;
         let source_metadata = fs::metadata(source_path)?;
         let size = source_metadata.len();
-        let create_only = strict && remote_id.is_none();
-        if strict {
+        let create_only = remote_id.is_none();
+        if strict || create_only {
             anyhow::ensure!(
                 if_match.is_none_or(|v| !v.trim().is_empty() && v != "*"),
                 "conditional upload requires a concrete version"
@@ -538,7 +544,7 @@ impl GraphBackend {
                 .map(|base| format!("{base}{}", &url["https://graph.microsoft.com".len()..]))
                 .unwrap_or(url);
             let content = fs::read(source_path)?;
-            let item: GraphDriveItem = retry_request(|| {
+            let item: GraphDriveItem = http::retry_file_put(remote_id.is_none(), || {
                 let request = upload_request(&self.client, &url, &access_token, if_match, &content);
                 if create_only {
                     request
@@ -563,7 +569,7 @@ impl GraphBackend {
             .map(|value| value.as_secs() as i64)
             .unwrap_or_default();
         let session_key = normalize_cloud_path(path);
-        let source_digest = upload::source_digest(source_path)?;
+        let mut contents = upload::UploadContents::inspect(source_path, size)?;
         let persisted = self
             .matching_upload_session(
                 &session_key,
@@ -571,7 +577,7 @@ impl GraphBackend {
                 source_modified_unix,
                 remote_id,
                 if_match,
-                &source_digest,
+                &contents.digest,
             )?
             .filter(|session| session.create_only == create_only);
         let resumed = match persisted {
@@ -619,7 +625,7 @@ impl GraphBackend {
                     remote_id: remote_id.map(str::to_string),
                     if_match: if_match.map(str::to_string),
                     create_only,
-                    source_digest: Some(source_digest),
+                    source_digest: Some(contents.digest.clone()),
                 },
             )?;
             (session.upload_url, 0)
@@ -629,8 +635,7 @@ impl GraphBackend {
             &self.client,
             &upload_url,
             path,
-            source_path,
-            size,
+            &mut contents,
             initial_offset,
             on_progress,
         );

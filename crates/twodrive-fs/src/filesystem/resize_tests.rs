@@ -335,3 +335,51 @@ fn path_truncate_failed_sync_hands_changed_bytes_to_live_recovery() {
         b"NEW!!"
     );
 }
+
+#[test]
+fn revision_restart_only_queues_moves_for_renames_and_promoted_exclusions() {
+    for case in ["content", "renamed", "promoted"] {
+        let (test, ino, cache) = offline_edit(&format!("restart-{case}"));
+        let original = test.fs.record_for_ino(ino).unwrap();
+        assert!(test.fs.db.begin_cached_write(&original).unwrap());
+        fs::write(&cache, b"new prefix").unwrap();
+        match case {
+            "renamed" => test
+                .fs
+                .db
+                .move_subtree_and_queue("file-readme", "/renamed.txt")
+                .unwrap(),
+            "promoted" => test
+                .fs
+                .db
+                .mark_state("file-readme", FileState::LocalOnly)
+                .unwrap(),
+            _ => {}
+        }
+        for _ in 0..2 {
+            let db = Database::new(test.fs.db.path());
+            recover_interrupted_writes(&db).unwrap();
+            let row = db.get_by_remote_id("file-readme").unwrap().unwrap();
+            assert_eq!(row.state, FileState::Dirty);
+            assert_eq!(fs::read(row.cache_path.unwrap()).unwrap(), b"new prefix");
+            let jobs = db.pending_metadata_operations().unwrap();
+            if case == "content" {
+                assert!(jobs.is_empty(), "ordinary edits must not schedule a move");
+            } else {
+                assert_eq!(jobs.len(), 1);
+                assert_eq!(jobs[0].local_id, "file-readme");
+                assert_eq!(
+                    jobs[0].path,
+                    if case == "renamed" {
+                        "/renamed.txt"
+                    } else {
+                        PATH
+                    }
+                );
+                assert_eq!(jobs[0].kind, twodrive_core::PendingMetadataKind::Move);
+            }
+        }
+        let row = test.fs.record_for_ino(ino).unwrap();
+        assert_eq!(test.fs.db.begin_upload(&row).unwrap(), case == "content");
+    }
+}
