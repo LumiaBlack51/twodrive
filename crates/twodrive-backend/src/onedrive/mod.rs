@@ -45,6 +45,23 @@ pub struct GraphBackend {
     control_folders: Mutex<std::collections::HashMap<String, (Instant, String)>>,
 }
 
+#[derive(Clone, Copy)]
+struct DeltaLimits {
+    pages: usize,
+    items: usize,
+    page_bytes: u64,
+    total_bytes: u64,
+}
+
+// Match stage_delta's page count. Ordinary delta responses include additional
+// Graph fields, so allow larger pages but bound the whole in-memory scan.
+const DELTA_LIMITS: DeltaLimits = DeltaLimits {
+    pages: 100_000,
+    items: 2_000_000,
+    page_bytes: 16 * 1024 * 1024,
+    total_bytes: 2 * 1024 * 1024 * 1024,
+};
+
 impl GraphBackend {
     pub fn from_paths(paths: &AppPaths) -> anyhow::Result<Self> {
         let config = Config::load_or_create(paths)?;
@@ -80,6 +97,87 @@ impl GraphBackend {
             control_permanent_delete_unavailable: std::sync::atomic::AtomicBool::new(false),
             control_folders: Mutex::new(std::collections::HashMap::new()),
         })
+    }
+
+    fn list_delta_bounded(
+        &self,
+        delta_link: Option<&str>,
+        mut limits: DeltaLimits,
+        check: &mut dyn FnMut() -> anyhow::Result<()>,
+    ) -> anyhow::Result<DeltaResult> {
+        use sha2::{Digest, Sha256};
+        let mut seen = std::collections::HashSet::new();
+        let mut url = delta_link
+            .map(str::to_string)
+            .unwrap_or_else(|| "https://graph.microsoft.com/v1.0/me/drive/root/delta".to_string());
+        let mut result = DeltaResult::default();
+        let started = Instant::now();
+
+        loop {
+            check()?;
+            anyhow::ensure!(seen.len() < limits.pages, "delta_page_limit");
+            let target = browse::trusted_graph(&url)?;
+            // Continuations contain private tokens. Keep only a fixed-size
+            // fingerprint and never put a URL or response body in an error.
+            anyhow::ensure!(
+                seen.insert(Sha256::digest(target.as_str().as_bytes())),
+                "delta_continuation_loop"
+            );
+            let page = seen.len();
+            let page_started = Instant::now();
+            eprintln!("twodrive: requesting OneDrive delta metadata page={page}");
+            let max = limits.page_bytes.min(limits.total_bytes);
+            anyhow::ensure!(max > 0, "delta_response_too_large");
+            let mut bytes = Vec::new();
+            self.get_checked(&url, check)?
+                .take(max + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|_| anyhow::anyhow!("delta_read_failed"))?;
+            check()?;
+            anyhow::ensure!(bytes.len() as u64 <= max, "delta_response_too_large");
+            limits.total_bytes -= bytes.len() as u64;
+            let body: GraphDeltaResponse = serde_json::from_slice(&bytes)
+                .map_err(|_| anyhow::anyhow!("invalid_delta_page"))?;
+            let item_count = body.value.len();
+            anyhow::ensure!(item_count <= limits.items, "delta_item_limit");
+            limits.items -= item_count;
+            for item in body.value {
+                if item.deleted.is_some() {
+                    result.deleted_remote_ids.push(item.id);
+                    continue;
+                }
+
+                let Some(entry) = item.into_metadata() else {
+                    continue;
+                };
+                result.entries.push(entry);
+            }
+            eprintln!(
+                "twodrive: received OneDrive delta page={page} items={item_count} elapsed_ms={}",
+                page_started.elapsed().as_millis()
+            );
+
+            if let Some(next) = body.next_link {
+                url = next;
+                continue;
+            }
+            let cursor = body
+                .delta_link
+                .ok_or_else(|| anyhow::anyhow!("delta_missing_cursor"))?;
+            browse::trusted_graph(&cursor)?;
+            check()?;
+            result.delta_link = Some(cursor);
+            break;
+        }
+        eprintln!(
+            "twodrive: completed OneDrive delta pages={} entries={} deleted={} elapsed_ms={}",
+            seen.len(),
+            result.entries.len(),
+            result.deleted_remote_ids.len(),
+            started.elapsed().as_millis()
+        );
+
+        Ok(result)
     }
 
     fn matching_upload_session(
@@ -132,9 +230,32 @@ impl GraphBackend {
         Ok(())
     }
 
+    #[cfg(test)]
+    fn test_get_url(&self, url: &str) -> String {
+        match &self.test_endpoint {
+            Some(base) => format!(
+                "{base}{}",
+                url.strip_prefix("https://graph.microsoft.com").unwrap()
+            ),
+            None => url.to_owned(),
+        }
+    }
+
     fn get_with_retry(&self, url: &str) -> anyhow::Result<reqwest::blocking::Response> {
+        self.get_checked(url, &mut || Ok(()))
+    }
+
+    fn get_checked(
+        &self,
+        url: &str,
+        check: &mut dyn FnMut() -> anyhow::Result<()>,
+    ) -> anyhow::Result<reqwest::blocking::Response> {
+        #[cfg(test)]
+        let url = self.test_get_url(url);
+        #[cfg(test)]
+        let url = url.as_str();
         let access_token = self.access_token()?;
-        retry_request(|| self.client.get(url).bearer_auth(&access_token))
+        retry_request_checked(|| self.client.get(url).bearer_auth(&access_token), check)
     }
 
     fn get_range_with_retry(
@@ -145,6 +266,10 @@ impl GraphBackend {
         check: &mut dyn FnMut() -> anyhow::Result<()>,
     ) -> anyhow::Result<reqwest::blocking::Response> {
         check()?;
+        #[cfg(test)]
+        let url = self.test_get_url(url);
+        #[cfg(test)]
+        let url = url.as_str();
         let access_token = self.access_token()?;
         let range = format!("bytes={start}-{end}");
         retry_request_checked(
@@ -157,6 +282,36 @@ impl GraphBackend {
             check,
         )
     }
+}
+
+// A same-length file assembled from two copies of the first chunk would
+// pass the metadata and final length checks. Validate each response before
+// appending it. Only the first request may fall back to a complete HTTP 200.
+fn response_limit(
+    response: &reqwest::blocking::Response,
+    start: u64,
+    end: u64,
+    size: u64,
+) -> Option<u64> {
+    let field = response.headers().get_all(reqwest::header::CONTENT_RANGE);
+    let mut headers = field.iter();
+    if response.status() == reqwest::StatusCode::OK && start == 0 && headers.next().is_none() {
+        return Some(size);
+    }
+    if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+        return None;
+    }
+    let (unit, spec) = headers.next()?.to_str().ok()?.split_once(' ')?;
+    if headers.next().is_some() || !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let (range, total) = spec.split_once('/')?;
+    let (first, last) = range.split_once('-')?;
+    let last = last.parse::<u64>().ok()?;
+    (first.parse::<u64>().ok()? == start
+        && (start..=end).contains(&last)
+        && (total == "*" || total.parse::<u64>().ok()? == size))
+        .then(|| last + 1)
 }
 
 impl CloudBackend for GraphBackend {
@@ -198,50 +353,15 @@ impl CloudBackend for GraphBackend {
     }
 
     fn list_delta(&self, delta_link: Option<&str>) -> anyhow::Result<DeltaResult> {
-        let mut url = delta_link
-            .map(str::to_string)
-            .unwrap_or_else(|| "https://graph.microsoft.com/v1.0/me/drive/root/delta".to_string());
-        let mut result = DeltaResult::default();
-        let started = Instant::now();
-        let mut page = 0_u64;
+        self.list_delta_checked(delta_link, &mut || Ok(()))
+    }
 
-        loop {
-            page += 1;
-            let page_started = Instant::now();
-            eprintln!("twodrive: requesting OneDrive delta metadata page={page}");
-            let body: GraphDeltaResponse = self.get_with_retry(&url)?.json()?;
-            let item_count = body.value.len();
-            for item in body.value {
-                if item.deleted.is_some() {
-                    result.deleted_remote_ids.push(item.id);
-                    continue;
-                }
-
-                let Some(entry) = item.into_metadata() else {
-                    continue;
-                };
-                result.entries.push(entry);
-            }
-            eprintln!(
-                "twodrive: received OneDrive delta page={page} items={item_count} elapsed_ms={}",
-                page_started.elapsed().as_millis()
-            );
-
-            if let Some(next) = body.next_link {
-                url = next;
-                continue;
-            }
-            result.delta_link = body.delta_link;
-            break;
-        }
-        eprintln!(
-            "twodrive: completed OneDrive delta pages={page} entries={} deleted={} elapsed_ms={}",
-            result.entries.len(),
-            result.deleted_remote_ids.len(),
-            started.elapsed().as_millis()
-        );
-
-        Ok(result)
+    fn list_delta_checked(
+        &self,
+        delta_link: Option<&str>,
+        check: &mut dyn FnMut() -> anyhow::Result<()>,
+    ) -> anyhow::Result<DeltaResult> {
+        self.list_delta_bounded(delta_link, DELTA_LIMITS, check)
     }
 
     fn download(&self, remote_id: &str) -> anyhow::Result<Vec<u8>> {
@@ -292,23 +412,27 @@ impl CloudBackend for GraphBackend {
 
         while bytes_done < size {
             let start = bytes_done;
-            let end = (start + RANGE_CHUNK - 1).min(size - 1);
+            let end = start.saturating_add(RANGE_CHUNK - 1).min(size - 1);
             let mut response =
                 self.get_range_with_retry(&url, start, end, &mut || on_progress(bytes_done))?;
 
+            let stop = response_limit(&response, start, end, size)
+                .ok_or_else(|| anyhow::anyhow!("invalid_content_range"))?;
             loop {
                 on_progress(bytes_done)?;
                 let read = response.read(&mut buffer)?;
                 if read == 0 {
                     break;
                 }
+                anyhow::ensure!(read as u64 <= stop - bytes_done, "invalid_content_length");
                 writer.write_all(&buffer[..read])?;
                 bytes_done += read as u64;
                 on_progress(bytes_done)?;
-                if bytes_done >= size {
-                    break;
-                }
             }
+            // A short, nonempty response resumes at the next byte. A 2xx
+            // followed by immediate EOF cannot advance this range.
+            anyhow::ensure!(bytes_done > start, "download_range_no_progress");
+            anyhow::ensure!(bytes_done == stop, "invalid_content_length");
         }
 
         Ok(bytes_done)
@@ -424,6 +548,8 @@ impl CloudBackend for GraphBackend {
     }
 }
 
+#[cfg(test)]
+mod progress_tests;
 #[cfg(test)]
 mod tests;
 

@@ -8,6 +8,12 @@ Open `~/TwoDrive/OneDrive` in GNOME Files (Nautilus). Directory entries come fro
 
 Create, edit, rename, move, and delete through the mount. Changes are committed locally before background Graph operations finish. Watch the [status emblems](../README.md#files-on-demand-at-a-glance), rather than treating an editor's successful save as cloud completion. Reading uncached content requires connectivity.
 
+### Interrupted downloads and metadata refreshes
+
+A valid short range resumes at the next byte. TwoDrive checks the range and its length before accepting the file. It accepts a whole-file response only on the first request. If a requested range returns no bytes while data is still missing, the download fails with `download_range_no_progress`. TwoDrive discards the partial download. Reopen the file to retry.
+
+The Linux mount and CLI check OneDrive delta pages before applying the batch. A repeated page, invalid continuation, missing final cursor or exceeded limit stops the refresh and keeps the previous cursor. One pass accepts up to 100,000 pages and 2,000,000 items including deletion notices, with at most 16 MiB of response data per page and 2 GiB in total. These limits apply to metadata responses only. The next refresh retries from the previous cursor. If errors persist, report the error code without copying continuation links. On unmount the client checks for cancellation between pages and during retry delays. An HTTP request already in progress can still wait for its timeout.
+
 ## Keep or release content
 
 Cloud deletion can remain pending after a path disappears locally. `twodrive status`

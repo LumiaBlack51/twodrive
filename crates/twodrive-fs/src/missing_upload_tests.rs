@@ -26,6 +26,7 @@ struct Backend {
     reject_bound: bool,
     inject_create_race: Option<&'static [u8]>,
     fail_metadata: bool,
+    metadata_requests: AtomicUsize,
     delete_notice: bool,
     fail_copy: bool,
     rename_requests: Mutex<Vec<String>>,
@@ -44,6 +45,7 @@ impl Backend {
             reject_bound: true,
             inject_create_race: None,
             fail_metadata: false,
+            metadata_requests: AtomicUsize::new(0),
             delete_notice: true,
             fail_copy: false,
             rename_requests: Mutex::new(vec![]),
@@ -56,6 +58,7 @@ impl Backend {
 }
 impl CloudBackend for Backend {
     fn get_metadata(&self, id: &str) -> anyhow::Result<Option<MetadataEntry>> {
+        self.metadata_requests.fetch_add(1, Ordering::SeqCst);
         if self.fail_metadata {
             return Err(RequestFailure::new(503, RequestOperation::Graph).into());
         }
@@ -234,6 +237,25 @@ impl Drop for Test {
 }
 
 #[test]
+fn cancelled_delta_keeps_the_old_cursor_and_does_not_apply_a_partial_batch() {
+    let test = Test::new("cancel-delta");
+    test.backend.delete(CLOUD).unwrap();
+    test.db.mark_cached(LOCAL, &test.cache).unwrap();
+    test.db.set_delta_link("previous").unwrap();
+    let mut checks = 0;
+    let result = crate::metadata::sync_delta_checked(&test.db, &test.backend, &mut || {
+        checks += 1;
+        anyhow::ensure!(checks == 1, "delta_cancelled");
+        Ok(())
+    });
+    assert_eq!(result.unwrap_err().to_string(), "delta_cancelled");
+    let reopened = Database::new(test.db.path());
+    assert_eq!(reopened.delta_link().unwrap().as_deref(), Some("previous"));
+    assert_eq!(reopened.all_records().unwrap().len(), 1);
+    assert!(reopened.get_by_remote_id(LOCAL).unwrap().is_some());
+}
+
+#[test]
 fn delta_delete_cannot_detach_a_newly_closed_write() {
     let test = Test::new("delta-close-race");
     test.backend.delete(CLOUD).unwrap();
@@ -241,7 +263,7 @@ fn delta_delete_cannot_detach_a_newly_closed_write() {
     test.db.mark_cached(LOCAL, &test.cache).unwrap();
     let writer = Database::new(test.db.path());
     let baseline = writer.get_by_remote_id(LOCAL).unwrap().unwrap();
-    crate::metadata::sync_delta_inner(&test.db, &test.backend, || {
+    crate::metadata::sync_delta_inner(&test.db, &test.backend, &mut || Ok(()), || {
         assert!(writer.begin_cached_write(&baseline)?);
         std::fs::write(&test.cache, EDIT)?;
         std::fs::OpenOptions::new()
@@ -272,7 +294,7 @@ fn delta_delete_rechecks_open_writes_moves_rebinds_and_upload_claims() {
         test.db.mark_cached(LOCAL, &test.cache).unwrap();
         let other = Database::new(test.db.path());
         let before = other.get_by_remote_id(LOCAL).unwrap().unwrap();
-        crate::metadata::sync_delta_inner(&test.db, &test.backend, || {
+        crate::metadata::sync_delta_inner(&test.db, &test.backend, &mut || Ok(()), || {
             match change {
                 "open" => assert!(other.begin_cached_write(&before)?),
                 "move" => other.move_subtree_and_queue(LOCAL, "/moved.txt")?,
@@ -1586,5 +1608,41 @@ fn persisted_create_intent_does_not_authorize_deleting_identical_content() {
         let pending = db.pending_delete_for_local_id(LOCAL).unwrap().unwrap();
         assert_eq!(pending.cloud_remote_id, None);
         assert_eq!(std::fs::read(&test.cache).unwrap(), EDIT);
+    }
+}
+
+#[test]
+fn cancelled_delta_stops_after_one_deferred_lookup_and_keeps_the_cursor() {
+    for fail in [false, true] {
+        let mut test = Test::new("cancel-deferred");
+        test.backend.delete_notice = false;
+        test.backend.fail_metadata = fail;
+        let db = &test.db;
+        db.set_delta_link("previous").unwrap();
+        let other = test.root.join("other");
+        std::fs::write(&other, EDIT).unwrap();
+        db.create_local_file("local-upload-other", "/other", &other)
+            .unwrap();
+        db.bind_cloud_identity("local-upload-other", "another", "v1")
+            .unwrap();
+        db.mark_dirty_with_size("local-upload-other", EDIT.len() as u64)
+            .unwrap();
+        for (key, path) in [(LOCAL, &test.cache), ("local-upload-other", &other)] {
+            db.apply_delta_deletion(&db.get_by_remote_id(key).unwrap().unwrap())
+                .unwrap();
+            db.mark_cached(key, path).unwrap();
+        }
+        assert_eq!(db.settled_delta_deletions().unwrap().len(), 2);
+        let calls = &test.backend.metadata_requests;
+        let result = crate::metadata::sync_delta_checked(db, &test.backend, &mut || {
+            anyhow::ensure!(calls.load(Ordering::SeqCst) == 0, "delta_cancelled");
+            Ok(())
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(result.unwrap_err().to_string(), "delta_cancelled");
+        let reopened = Database::new(db.path());
+        assert_eq!(reopened.delta_link().unwrap().as_deref(), Some("previous"));
+        assert_eq!(reopened.settled_delta_deletions().unwrap().len(), 2);
+        assert!(reopened.get_by_path("/Documents").unwrap().is_none());
     }
 }

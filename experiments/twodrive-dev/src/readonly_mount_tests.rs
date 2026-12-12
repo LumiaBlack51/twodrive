@@ -1907,3 +1907,41 @@ fn repeated_head_metadata_queries_share_parent_listing_without_downloading() {
     assert_eq!(fixture.metadata_reads.load(Ordering::SeqCst), 0);
     assert_eq!(fixture.downloads.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+fn editable_observations_retry_failed_persistence_without_advancing_the_baseline() {
+    let root = tempfile::tempdir().unwrap();
+    let recovery = root.path().join("recovery");
+    let fixture = Fixture::new(b"old bytes");
+    let writer = crate::mount_write::Writer::new(Backend::new(fixture.clone()), &recovery).unwrap();
+    let first = fixture.meta();
+    // A directory at the destination rejects the atomic file publication
+    // without requiring permissions tricks or a full filesystem.
+    let index = recovery.join("observed.json");
+    std::fs::create_dir(&index).unwrap();
+    assert!(writer.observe(&first).is_err());
+    assert!(
+        writer.observe(&first).is_err(),
+        "a failed save must be retried"
+    );
+    std::fs::remove_dir(&index).unwrap();
+    fixture.change(b"new bytes");
+    writer.observe(&fixture.meta()).unwrap();
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&index).unwrap()).unwrap();
+    assert_eq!(saved[&first.path]["id"], first.remote_id);
+    assert_eq!(saved[&first.path]["etag"], first.etag);
+    let (id, mut file) = writer.spool(&first.path).unwrap();
+    file.write_all(b"unsynced edit").unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    drop(writer);
+
+    // A restart with a pending edit still has to reject the new cloud version.
+    let writer = crate::mount_write::Writer::new(Backend::new(fixture.clone()), &recovery).unwrap();
+    let error = writer.put(&id, &first.path).unwrap_err();
+    assert!(error.to_string().contains("云端版本已改变"));
+    assert_eq!(
+        std::fs::read(recovery.join(format!("{id}.content"))).unwrap(),
+        b"unsynced edit"
+    );
+}
