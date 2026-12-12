@@ -26,6 +26,7 @@ struct Backend {
     reject_bound: bool,
     inject_create_race: Option<&'static [u8]>,
     fail_metadata: bool,
+    delete_notice: bool,
     fail_copy: bool,
     rename_requests: Mutex<Vec<String>>,
     on_bound: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -42,6 +43,7 @@ impl Backend {
             reject_bound: true,
             inject_create_race: None,
             fail_metadata: false,
+            delete_notice: true,
             fail_copy: false,
             rename_requests: Mutex::new(vec![]),
             on_bound: Mutex::new(None),
@@ -63,7 +65,11 @@ impl CloudBackend for Backend {
     fn list_delta(&self, _: Option<&str>) -> anyhow::Result<DeltaResult> {
         Ok(DeltaResult {
             entries: self.list_all()?,
-            deleted_remote_ids: vec![CLOUD.into()],
+            deleted_remote_ids: if self.delete_notice {
+                vec![CLOUD.into()]
+            } else {
+                Vec::new()
+            },
             delta_link: Some("mock-next".into()),
         })
     }
@@ -214,6 +220,224 @@ impl Drop for Test {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.root);
     }
+}
+
+#[test]
+fn delta_delete_cannot_detach_a_newly_closed_write() {
+    let test = Test::new("delta-close-race");
+    test.backend.delete(CLOUD).unwrap();
+    std::fs::write(&test.cache, [0; EDIT.len()]).unwrap();
+    test.db.mark_cached(LOCAL, &test.cache).unwrap();
+    let writer = Database::new(test.db.path());
+    let baseline = writer.get_by_remote_id(LOCAL).unwrap().unwrap();
+    crate::metadata::sync_delta_inner(&test.db, &test.backend, || {
+        assert!(writer.begin_cached_write(&baseline)?);
+        std::fs::write(&test.cache, EDIT)?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&test.cache)?
+            .sync_all()?;
+        writer.mark_dirty_with_size(LOCAL, EDIT.len() as u64)
+    })
+    .unwrap();
+    let reopened = Database::new(test.db.path());
+    reopened.init().unwrap();
+    assert_eq!(std::fs::read(&test.cache).unwrap(), EDIT);
+    let kept = reopened
+        .get_by_remote_id(LOCAL)
+        .unwrap()
+        .expect("new bytes lost their index after delta");
+    assert_eq!(kept.state, FileState::Dirty);
+    assert_eq!(kept.cache_path.as_ref(), Some(&test.cache));
+    assert_eq!(recover_dirty_uploads(&reopened, &test.backend).unwrap(), 1);
+    test.check_copy();
+}
+
+#[test]
+fn delta_delete_rechecks_open_writes_moves_rebinds_and_upload_claims() {
+    for change in ["open", "move", "rebind", "claim", "clean"] {
+        let test = Test::new(&format!("delta-{change}"));
+        test.backend.delete(CLOUD).unwrap();
+        test.db.mark_cached(LOCAL, &test.cache).unwrap();
+        let other = Database::new(test.db.path());
+        let before = other.get_by_remote_id(LOCAL).unwrap().unwrap();
+        crate::metadata::sync_delta_inner(&test.db, &test.backend, || {
+            match change {
+                "open" => assert!(other.begin_cached_write(&before)?),
+                "move" => other.move_subtree_and_queue(LOCAL, "/moved.txt")?,
+                "rebind" => other.bind_cloud_identity(LOCAL, "another-cloud-id", "new-version")?,
+                "claim" => {
+                    other.mark_state(LOCAL, FileState::Dirty)?;
+                    assert!(other.begin_upload(&other.get_by_remote_id(LOCAL)?.unwrap())?);
+                    // The claim is durable even if another path marked the row clean.
+                    other.mark_cached(LOCAL, &test.cache)?;
+                }
+                "clean" => (),
+                _ => unreachable!(),
+            }
+            Ok(())
+        })
+        .unwrap();
+        let db = Database::new(test.db.path());
+        db.init().unwrap();
+        assert_eq!(db.delta_link().unwrap().as_deref(), Some("mock-next"));
+        sync_delta_metadata(&db, &test.backend).unwrap();
+        let current = db.get_by_remote_id(LOCAL).unwrap();
+        if change == "clean" {
+            assert!(current.is_none());
+            continue;
+        }
+        let current = current.expect("protected owner removed");
+        assert_eq!(std::fs::read(current.cache_path.unwrap()).unwrap(), EDIT);
+        match change {
+            "open" => assert_eq!(current.state, FileState::Writing),
+            "move" => {
+                assert_eq!(current.metadata.path, "/moved.txt");
+                assert_eq!(
+                    db.pending_metadata_operation(LOCAL).unwrap().unwrap().path,
+                    "/moved.txt"
+                );
+            }
+            "rebind" => assert_eq!(current.cloud_remote_id.as_deref(), Some("another-cloud-id")),
+            "claim" => assert!(db.settled_delta_deletions().unwrap().is_empty()),
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
+fn delta_delete_retries_only_after_quiescence_and_confirms_the_current_owner() {
+    for restored in [false, true] {
+        let mut test = Test::new("delta-replay");
+        if !restored {
+            test.backend.delete(CLOUD).unwrap();
+        }
+        // This file is still dirty. Other entries and the cursor should advance.
+        sync_delta_metadata(&test.db, &test.backend).unwrap();
+        let db = Database::new(test.db.path());
+        db.init().unwrap();
+        assert!(db.get_by_path("/Documents").unwrap().is_some());
+        assert_eq!(db.delta_link().unwrap().as_deref(), Some("mock-next"));
+        assert!(db.settled_delta_deletions().unwrap().is_empty());
+        db.mark_cached(LOCAL, &test.cache).unwrap();
+        assert_eq!(db.settled_delta_deletions().unwrap().len(), 1);
+
+        // Neither a duplicate deletion nor a transient metadata error is proof.
+        test.backend.fail_metadata = true;
+        sync_delta_metadata(&db, &test.backend).unwrap();
+        assert_eq!(db.settled_delta_deletions().unwrap().len(), 1);
+        test.backend.fail_metadata = false;
+        test.backend.delete_notice = false;
+        sync_delta_metadata(&db, &test.backend).unwrap();
+        assert!(db.settled_delta_deletions().unwrap().is_empty());
+        assert_eq!(db.get_by_remote_id(LOCAL).unwrap().is_some(), restored);
+    }
+}
+
+#[test]
+fn delta_delete_rechecks_the_version_after_deferred_cloud_lookup() {
+    let test = Test::new("delta-stale-verification");
+    test.backend.delete(CLOUD).unwrap();
+    sync_delta_metadata(&test.db, &test.backend).unwrap();
+    test.db.mark_cached(LOCAL, &test.cache).unwrap();
+    let checked = test.db.settled_delta_deletions().unwrap().pop().unwrap();
+    let other = Database::new(test.db.path());
+    other
+        .bind_cloud_identity(LOCAL, CLOUD, "new-version")
+        .unwrap();
+    test.db.resolve_delta_deletion(&checked, false).unwrap();
+    test.db.resolve_delta_deletion(&checked, true).unwrap();
+    assert_eq!(other.settled_delta_deletions().unwrap().len(), 1);
+    let newer = other.get_by_remote_id(LOCAL).unwrap().unwrap();
+    assert_eq!(newer.metadata.etag, "new-version");
+    assert!(other.begin_cached_write(&newer).unwrap());
+    test.db.resolve_delta_deletion(&newer, false).unwrap();
+    assert_eq!(
+        other.get_by_remote_id(LOCAL).unwrap().unwrap().state,
+        FileState::Writing
+    );
+}
+
+#[test]
+fn delta_delete_does_not_let_a_same_name_import_bypass_an_upload_claim() {
+    let test = Test::new("delta-blocked-import");
+    test.backend.delete(CLOUD).unwrap();
+    test.backend
+        .upload(ORIGINAL, b"replacement".to_vec())
+        .unwrap();
+    let record = test.db.get_by_remote_id(LOCAL).unwrap().unwrap();
+    assert!(test.db.begin_upload(&record).unwrap());
+    test.db.mark_cached(LOCAL, &test.cache).unwrap();
+    sync_delta_metadata(&test.db, &test.backend).unwrap();
+    let kept = test.db.get_by_path(ORIGINAL).unwrap().unwrap();
+    assert_eq!(kept.metadata.remote_id, LOCAL);
+    assert_eq!(std::fs::read(kept.cache_path.unwrap()).unwrap(), EDIT);
+    assert!(test.db.settled_delta_deletions().unwrap().is_empty());
+}
+
+#[test]
+fn delta_delete_waits_for_children_and_their_ancestor_move() {
+    let test = Test::new("delta-parent");
+    let db = &test.db;
+    db.upsert_metadata(&MetadataEntry::new_dir("dir", "/dir", 1, "dir-v1"))
+        .unwrap();
+    db.upsert_metadata(&MetadataEntry::new_file(
+        "child",
+        "/dir/child",
+        5,
+        1,
+        "child-v1",
+    ))
+    .unwrap();
+    let parent = db.get_by_remote_id("dir").unwrap().unwrap();
+    db.apply_delta_deletion(&parent).unwrap();
+    assert!(db.get_by_remote_id("dir").unwrap().is_some());
+    assert!(db.settled_delta_deletions().unwrap().is_empty());
+    db.move_subtree_and_queue("dir", "/moved").unwrap();
+    let child = db.get_by_remote_id("child").unwrap().unwrap();
+    db.apply_delta_deletion(&child).unwrap();
+    assert!(db.get_by_remote_id("child").unwrap().is_some());
+    assert!(db.settled_delta_deletions().unwrap().is_empty());
+    db.complete_metadata_operation(
+        "dir",
+        "/moved",
+        &MetadataEntry::new_dir("dir", "/moved", 2, "dir-v2"),
+    )
+    .unwrap();
+    let ready = db.settled_delta_deletions().unwrap();
+    assert_eq!(ready.len(), 1);
+    assert_eq!(ready[0].metadata.remote_id, "child");
+    db.resolve_delta_deletion(&ready[0], false).unwrap();
+    let ready = db.settled_delta_deletions().unwrap();
+    assert_eq!(ready.len(), 1);
+    assert_eq!(ready[0].metadata.remote_id, "dir");
+    db.resolve_delta_deletion(&ready[0], true).unwrap();
+    assert!(db.settled_delta_deletions().unwrap().is_empty());
+    assert!(db.get_by_remote_id("dir").unwrap().is_some());
+}
+
+#[cfg(unix)]
+#[test]
+fn delta_delete_does_not_advance_on_database_failure() {
+    let test = Test::new("delta-record-failure");
+    test.backend.delete(CLOUD).unwrap();
+    test.db.set_delta_link("mock-before").unwrap();
+    rusqlite::Connection::open(test.db.path())
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER deny_deferral BEFORE UPDATE OF pending_delta_delete_id ON files
+            BEGIN SELECT RAISE(ABORT,'cannot retain deletion'); END;",
+        )
+        .unwrap();
+    assert!(sync_delta_metadata(&test.db, &test.backend).is_err());
+    assert_eq!(
+        test.db.delta_link().unwrap().as_deref(),
+        Some("mock-before")
+    );
+    assert_eq!(
+        test.db.get_by_remote_id(LOCAL).unwrap().unwrap().state,
+        FileState::Dirty
+    );
 }
 
 #[test]
