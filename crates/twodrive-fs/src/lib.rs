@@ -3,6 +3,7 @@
 mod activity;
 mod cache_io;
 mod conflicts;
+mod create_upload;
 #[cfg(unix)]
 mod filesystem;
 mod hydration;

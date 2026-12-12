@@ -5,7 +5,7 @@ use paths::{
     encode_graph_path, graph_parent_lookup_url, split_cloud_parent_name, validate_graph_file_path,
 };
 use reqwest::blocking::Client;
-use reqwest::header::{IF_MATCH, RANGE};
+use reqwest::header::RANGE;
 use std::fs::{self};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -16,7 +16,7 @@ use upload::{
     GraphUploadSession, PersistedUploadSession, UploadContents, UploadSessionStore,
     query_upload_offset, shared_upload_session_store, simple_upload_url, upload_request,
     upload_session_create_url, upload_session_file, upload_session_request_body,
-    uses_upload_session,
+    uses_upload_session, versioned_request,
 };
 mod auth;
 pub mod browse;
@@ -96,6 +96,7 @@ impl GraphBackend {
             .get(key)
             .filter(|session| {
                 session.source_size == source_size
+                    && session.create_only == remote_id.is_none()
                     && session.content_id.as_deref() == Some(content_id)
                     && session.remote_id.as_deref() == remote_id
                     && session.if_match.as_deref() == if_match
@@ -452,8 +453,14 @@ impl CloudBackend for GraphBackend {
 #[cfg(test)]
 mod tests;
 
-// Historical classification is deliberately unchanged, including wrapped errors.
+// Interpret structured Graph conflicts and retain legacy 412 message support.
 pub(crate) fn is_conflict_error(err: &anyhow::Error) -> bool {
+    if let Some(failure) = err.downcast_ref::<crate::diagnostics::RequestFailure>() {
+        return failure.operation == crate::diagnostics::RequestOperation::Graph
+            && (failure.status == 412
+                || (failure.status == 409
+                    && [failure.code, failure.inner_code].contains(&"nameAlreadyExists")));
+    }
     let text = err.to_string();
     text.contains("HTTP 412") || text.contains("Precondition Failed")
 }
@@ -475,8 +482,13 @@ impl GraphBackend {
         let size = content.len() as u64;
         let access_token = self.access_token()?;
         let url = simple_upload_url(path, remote_id);
-        let item: GraphDriveItem = retry_request(|| {
-            upload_request(&self.client, &url, &access_token, if_match, &content)
+        let item: GraphDriveItem = http::retry_file_put(remote_id.is_none(), || {
+            versioned_request(
+                upload_request(&self.client, &url, &access_token, None, &content),
+                remote_id.is_none(),
+                if_match,
+                false,
+            )
         })?
         .json()?;
         let uploaded = item.into_metadata_at_path(path).ok_or_else(|| {
@@ -520,18 +532,14 @@ impl GraphBackend {
                 None
             };
             let create_url = upload_session_create_url(remote_id, parent_id.as_deref(), &name)?;
-            let body = upload_session_request_body();
+            let body = upload_session_request_body(remote_id.is_none());
             let session: GraphUploadSession = retry_request(|| {
                 let builder = self
                     .client
                     .post(&create_url)
                     .bearer_auth(&access_token)
                     .json(&body);
-                if let Some(etag) = if_match.filter(|etag| !etag.trim().is_empty()) {
-                    builder.header(IF_MATCH, etag.to_string())
-                } else {
-                    builder
-                }
+                versioned_request(builder, remote_id.is_none(), if_match, true)
             })?
             .json()?;
             self.save_upload_session(
@@ -539,6 +547,7 @@ impl GraphBackend {
                 PersistedUploadSession {
                     upload_url: session.upload_url.clone(),
                     source_size: size,
+                    create_only: remote_id.is_none(),
                     content_id: Some(contents.id.clone()),
                     remote_id: remote_id.map(str::to_string),
                     if_match: if_match.map(str::to_string),

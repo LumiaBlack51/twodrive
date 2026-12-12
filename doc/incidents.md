@@ -2,6 +2,42 @@
 
 从 2026-09-15 起持续维护。每次故障新增条目，最近的条目放在前面；复发也单独记录并关联历史条目。维护流程见 [AGENTS.md](../AGENTS.md)。更早的调查保留在[文档索引](README.md#engineering-notes)，不追溯标记为已按本流程验证。
 
+## TD-20261212-03：离线新建文件可能覆盖其他设备的同名版本
+
+- 日期：2026-12-12。状态：已复现并在隔离后端验证。
+- 影响版本：main 0.2.30、dev 根工作区 0.2.24 的 Linux FUSE 首次文件上传。
+- 关联：[审查 #108 A-03](https://github.com/LumiaBlack51/twodrive/issues/108)、TD-20261101-01（绑定目标丢失后的冲突恢复）、TD-20261108-03/04（排除备份交接）、TD-20261212-07（模拟版本）。本次触发条件是从未绑定过云端身份的本地文件。
+
+### 症状与影响
+
+离线设备新建文稿后，另一设备先创建同名文件。旧上传路径可能直接替换另一设备的版本。未发现能证明用户实际遭遇此时序的证据。
+
+### 触发条件与复现
+
+在临时数据库创建未绑定的 Dirty 文件，在 MockBackend 独立写入同名的不同内容。main 原实现运行 `recover_dirty_uploads` 后读取原远端 ID，返回本地编辑，旧字节断言失败。
+
+### 根因与证据
+
+上传预检只处理待删除目标和已有本地所有者。同名对象没有本地所有者时继续按路径上传，预检与写入之间也可能发生抢占。[Graph PUT](https://learn.microsoft.com/en-us/graph/api/resources/driveitem?view=graph-rest-1.0#instance-attributes) 默认替换，[分片会话](https://learn.microsoft.com/en-us/graph/api/driveitem-createuploadsession?view=graph-rest-1.0) 原先明确请求替换。旧冲突恢复还假设原件一定有绑定 ID。
+
+### 解决办法与恢复操作
+
+首次 PUT 与创建分片会话请求排他新建，不能续用旧的替换会话。已有目标仍按原 ID 与 ETag 更新，排除备份沿用旧版本基线。没有绑定的同名冲突单独上传本地副本，再登记原路径的云端版本。副本名也已占用时保留本地编辑。
+
+文件及删除队列增加可空的 `upload_create_sha256`。首次发送前持久化目标路径、缓存和内容摘要。确认拒绝时撤销本次摘要。结果不明时仅在上传声明匹配、远端完整正文摘要一致、读前读后 ID 和 ETag 稳定时认回。旧的未知删除声明缺少摘要时，不凭同名文件执行覆盖或删除。没有对用户文件执行恢复操作。
+
+### 验证结果与边界
+
+main 验证了小文件与分片建会话请求、旧 replace 会话不可复用、回环服务器最后一片 409，以及首次小文件请求 503 后重试 409 的不确定结果。后端、核心与文件系统共 236 项通过，15 项未运行，三包全目标严格 Clippy 通过。 测试只用临时数据库、模拟文件与本地 HTTP。未执行真实 OneDrive 上传、跨设备协作或 Windows CFAPI 验证。摘要和版本核对不能证明另一设备是否独立写入了完全相同的字节。
+
+### 防复发措施与后续
+
+保留 `unbound_name_collision_preserves_both_files_across_restart`、`name_appearing_after_preflight_is_not_replaced`、`interrupted_create_reconciles_only_matching_bytes_without_another_put` 及冲突副本回执、同字节无声明、旧删除声明、已绑定覆盖与排除备份对照。
+
+### 交付记录
+
+提交和发布待补充。
+
 ## TD-20261212-07：模拟后端不同名称共享正文，旧版本仍可写入
 
 - 日期：2026-12-12。状态：已在隔离 MockBackend 验证。

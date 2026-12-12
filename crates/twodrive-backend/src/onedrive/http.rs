@@ -11,6 +11,24 @@ where
 {
     retry_request_checked(build, &mut || Ok(()))
 }
+/// A second PUT can report a name collision because a previous response
+/// was lost. Defer that case to durable receipt recovery instead of treating
+/// it as a definite rejection or retrying an unconditional replacement.
+pub(super) fn retry_file_put(
+    create_only: bool,
+    mut build: impl FnMut() -> RequestBuilder,
+) -> anyhow::Result<reqwest::blocking::Response> {
+    let mut attempts = 0;
+    let result = retry_request(|| {
+        attempts += 1;
+        build()
+    });
+    if create_only && attempts > 1 && result.as_ref().is_err_and(super::is_conflict_error) {
+        anyhow::bail!("uncertain first upload after retry; verify the remote version");
+    }
+    result
+}
+
 pub(super) fn retry_request_named<F>(
     operation: RequestOperation,
     mut build: F,
@@ -136,4 +154,34 @@ pub(super) fn parse_retry_after_seconds(value: &str) -> Option<Duration> {
     Some(Duration::from_secs(
         (date.unix_timestamp() - twodrive_core::now_unix()).max(0) as u64,
     ))
+}
+
+#[cfg(test)]
+mod create_retry_tests {
+    use super::*;
+    #[test]
+    fn rejection_after_an_uncertain_put_requires_receipt_recovery() {
+        use tiny_http::{Header, Response, Server};
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let target = format!("http://{}/file", server.server_addr());
+        let worker = std::thread::spawn(move || {
+            for status in [503, 409] {
+                server
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .unwrap()
+                    .respond(
+                        Response::from_string(r#"{"error":{"code":"nameAlreadyExists"}}"#)
+                            .with_header(Header::from_bytes("Retry-After", "0").unwrap())
+                            .with_status_code(status),
+                    )
+                    .unwrap();
+            }
+        });
+        let client = reqwest::blocking::Client::new();
+        let error = retry_file_put(true, || client.put(&target)).unwrap_err();
+        worker.join().unwrap();
+        assert!(!super::super::is_conflict_error(&error));
+        assert!(error.to_string().contains("uncertain first upload"));
+    }
 }
