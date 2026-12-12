@@ -1,6 +1,7 @@
 //! Reconcile an uncertain first upload without turning a name lookup into a PUT.
 use sha2::{Digest, Sha256};
-use std::io::{Read, Seek};
+use std::fs::File;
+use std::io::{Read, Seek, Write};
 use std::path::Path;
 use twodrive_backend::CloudBackend;
 use twodrive_core::{Database, MetadataEntry};
@@ -23,21 +24,63 @@ pub(crate) struct CreateClaim<'a> {
 }
 
 impl CreateClaim<'_> {
-    pub fn upload<B: CloudBackend, R: Read + Seek>(
+    pub fn upload<B: CloudBackend>(
         &self,
         backend: &B,
-        source: &mut R,
+        mut source: &File,
         occupied: Option<MetadataEntry>,
-        send: impl FnOnce(&mut R) -> anyhow::Result<MetadataEntry>,
+        send: impl FnOnce(&Path) -> anyhow::Result<MetadataEntry>,
     ) -> anyhow::Result<MetadataEntry> {
+        // The provider accepts a path and can reopen it after the intent is
+        // durable. Stage the exact bytes fed into the hash, not a second read.
+        let mut snapshot = if occupied.is_none() {
+            let parent = self
+                .cache
+                .parent()
+                .ok_or_else(|| anyhow::anyhow!("missing cache directory"))?;
+            Some(tempfile::NamedTempFile::new_in(parent)?)
+        } else {
+            None
+        };
+        let before = source.metadata()?;
         let mut hash = Sha256::new();
+        let mut buf = vec![0u8; 128 * 1024];
+        let mut size = 0u64;
         source.rewind()?;
-        let size = std::io::copy(source, &mut hash)?;
-        source.rewind()?;
+        loop {
+            let read = source.read(&mut buf)?;
+            if read == 0 {
+                break;
+            }
+            if let Some(snapshot) = &mut snapshot {
+                snapshot.write_all(&buf[..read])?;
+            }
+            hash.update(&buf[..read]);
+            size += read as u64;
+        }
+        let after = source.metadata()?;
+        anyhow::ensure!(
+            before.len() == size
+                && after.len() == size
+                && before.modified()? == after.modified()?,
+            "source changed during create snapshot"
+        );
         let digest = format!("{:x}", hash.finalize());
         let remote = if let Some(remote) = occupied {
             remote
         } else {
+            let snapshot = snapshot.ok_or_else(|| anyhow::anyhow!("missing create snapshot"))?;
+            // Preserve the timestamp used for resumable uploads. Close the
+            // writer and keep the temporary name scoped to this one attempt.
+            snapshot.as_file().set_modified(before.modified()?)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                snapshot
+                    .as_file()
+                    .set_permissions(std::fs::Permissions::from_mode(0o400))?;
+            }
+            let snapshot = snapshot.into_temp_path();
             self.db.record_create_intent(
                 self.local_id,
                 self.path,
@@ -45,7 +88,7 @@ impl CreateClaim<'_> {
                 &digest,
                 self.deleting,
             )?;
-            let result = send(source);
+            let result = send(&snapshot);
             if result
                 .as_ref()
                 .is_err_and(|err| backend.is_conflict_error(err))
@@ -104,9 +147,9 @@ impl CreateClaim<'_> {
         progress: &mut dyn FnMut(u64, u64) -> anyhow::Result<()>,
     ) -> anyhow::Result<MetadataEntry> {
         let occupied = backend.get_metadata_by_path(self.path)?;
-        let mut source = std::fs::File::open(self.cache)?;
-        self.upload(backend, &mut source, occupied, |_| {
-            backend.upload_file_with_version(self.path, self.cache, None, None, progress)
+        let source = File::open(self.cache)?;
+        self.upload(backend, &source, occupied, |snapshot| {
+            backend.upload_file_with_version(self.path, snapshot, None, None, progress)
         })
     }
 }

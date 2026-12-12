@@ -31,6 +31,7 @@ struct Backend {
     rename_requests: Mutex<Vec<String>>,
     on_bound: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     on_copy: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    last_source: Mutex<Option<PathBuf>>,
     on_ack: Mutex<Option<OnAck>>,
 }
 impl Backend {
@@ -48,6 +49,7 @@ impl Backend {
             rename_requests: Mutex::new(vec![]),
             on_bound: Mutex::new(None),
             on_copy: Mutex::new(None),
+            last_source: Mutex::new(None),
             on_ack: Mutex::new(None),
         }
     }
@@ -136,6 +138,15 @@ impl CloudBackend for Backend {
             self.inner.upload(path, winner.to_vec())?;
         }
         self.copies.fetch_add(1, Ordering::SeqCst);
+        *self.last_source.lock().unwrap() = Some(source.to_owned());
+        #[cfg(unix)]
+        if id.is_none() {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(source)?.permissions().mode() & 0o777,
+                0o400
+            );
+        }
         if self.fail_copy {
             return Err(RequestFailure::new(503, RequestOperation::Graph).into());
         }
@@ -1445,4 +1456,91 @@ fn late_conflict_ack_preserves_atomic_replacement() {
 #[test]
 fn late_conflict_ack_never_gives_deletion_the_new_edits_cache() {
     conflict_ack_after_edit(false, false);
+}
+
+fn edit_after_intent_before_provider_read(conflict: bool) {
+    use sha2::{Digest, Sha256};
+    let test = Test::unbound("intent-source");
+    if conflict {
+        test.backend
+            .upload(ORIGINAL, b"independent".to_vec())
+            .unwrap();
+    }
+    let db = Database::new(test.db.path());
+    let cache = test.cache.clone();
+    *test.backend.on_copy.lock().unwrap() = Some(Box::new(move || {
+        let claimed = db.get_by_remote_id(LOCAL).unwrap().unwrap();
+        assert!(db.begin_cached_write(&claimed).unwrap());
+        std::fs::write(&cache, vec![b'X'; EDIT.len()]).unwrap();
+        db.mark_dirty_with_size(LOCAL, EDIT.len() as u64).unwrap();
+    }));
+    let local = test.db.get_by_remote_id(LOCAL).unwrap().unwrap();
+    assert!(
+        !crate::recover_dirty_record(&test.db, &test.backend, local, &mut |_, _| anyhow::bail!(
+            "lost create receipt"
+        ))
+        .unwrap()
+    );
+    let uploaded = test
+        .backend
+        .list_all()
+        .unwrap()
+        .into_iter()
+        .find(|entry| {
+            if conflict {
+                entry.name.contains("TwoDrive conflict")
+            } else {
+                entry.path == ORIGINAL
+            }
+        })
+        .unwrap();
+    let sent = test.backend.download(&uploaded.remote_id).unwrap();
+    let digest: String = rusqlite::Connection::open(test.db.path())
+        .unwrap()
+        .query_row(
+            "SELECT upload_create_sha256 FROM files WHERE remote_id=?1",
+            [LOCAL],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(digest, format!("{:x}", Sha256::digest(&sent)));
+    assert_eq!(sent, EDIT);
+    let pending = Database::new(test.db.path())
+        .get_by_remote_id(LOCAL)
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.state, FileState::Dirty);
+    assert_eq!(
+        std::fs::read(pending.cache_path.unwrap()).unwrap(),
+        vec![b'X'; EDIT.len()]
+    );
+    let snapshot = test.backend.last_source.lock().unwrap().clone().unwrap();
+    assert_ne!(snapshot, test.cache);
+    assert!(!snapshot.exists());
+}
+
+#[test]
+fn create_intent_matches_sent_bytes_across_edit_and_lost_receipt() {
+    edit_after_intent_before_provider_read(false);
+}
+
+#[test]
+fn conflict_intent_matches_sent_bytes_across_edit_and_lost_receipt() {
+    edit_after_intent_before_provider_read(true);
+}
+
+#[test]
+fn create_intent_removes_private_snapshot_on_success_and_failure() {
+    for failed in [false, true] {
+        let mut test = Test::unbound("intent-cleanup");
+        test.backend.fail_copy = failed;
+        assert_eq!(
+            recover_dirty_uploads(&test.db, &test.backend).unwrap(),
+            usize::from(!failed)
+        );
+        let snapshot = test.backend.last_source.lock().unwrap().clone().unwrap();
+        assert_ne!(snapshot, test.cache);
+        assert!(!snapshot.exists());
+        assert_eq!(std::fs::read(&test.cache).unwrap(), EDIT);
+    }
 }
