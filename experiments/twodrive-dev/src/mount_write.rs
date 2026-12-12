@@ -14,7 +14,10 @@ use std::{
     fs::File,
     io::Write,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 #[path = "editor_locks.rs"]
 mod editor_locks;
@@ -39,6 +42,9 @@ pub(crate) struct Writer {
     backend: Backend,
     state: State,
     observed: Mutex<HashMap<String, Version>>,
+    // Accessed only under the observed lock. Failed publications must not
+    // turn a second observation into a successful in-memory cache hit.
+    observation_save_pending: AtomicBool,
     mutation: Mutex<()>,
     editor_locks: Option<Arc<editor_locks::EditorLocks>>,
     local_excluded: crate::local_upload_exclusions::LocalExcluded,
@@ -208,6 +214,7 @@ impl Writer {
             backend,
             state,
             observed: Mutex::new(observed),
+            observation_save_pending: AtomicBool::new(false),
             mutation: Mutex::default(),
             local_excluded: crate::local_upload_exclusions::LocalExcluded::new(
                 &directory.join("local-excluded"),
@@ -261,16 +268,17 @@ impl Writer {
             .observed
             .lock()
             .map_err(|_| anyhow::anyhow!("版本记录不可用"))?;
-        let mut changed = false;
         for entry in entries {
             if entry.path != "/" && !seen.contains_key(&entry.path) {
                 ensure!(seen.len() < 100000, "挂载版本记录超过预算");
                 seen.insert(entry.path.clone(), Version::from(entry));
-                changed = true;
+                self.observation_save_pending.store(true, Ordering::Relaxed);
             }
         }
-        if changed {
+        if self.observation_save_pending.load(Ordering::Relaxed) {
             self.state.save("observed.json", &*seen)?;
+            self.observation_save_pending
+                .store(false, Ordering::Relaxed);
         }
         Ok(())
     }
