@@ -12,7 +12,7 @@ use twodrive_core::{
 use crate::activity::ActivityGuard;
 use crate::cache_io::has_existing_cache;
 use crate::conflicts::{preserve_conflict_copy, record_upload_etag, record_upload_remote_id};
-use crate::create_upload::{CreateClaim, NameCollision};
+use crate::create_upload::{CreateClaim, NameCollision, UploadReceipt};
 use crate::locks::item_sync_lock;
 use crate::upload_queue::{UploadCommand, UploadQueue};
 
@@ -226,16 +226,17 @@ pub fn recover_dirty_record<B: CloudBackend>(
         }
         .upload(backend, &mut snapshot, occupied, send)
     } else {
-        send(&mut snapshot)
+        send(&mut snapshot).map(UploadReceipt::Provider)
     };
     let elapsed = started.elapsed();
     drop(activity);
     match uploaded_result {
-        Ok(uploaded) => {
+        Ok(receipt) => {
+            let (uploaded, confirmed) = receipt.into_parts();
             let _commit_guard = upload_commit_lock()
                 .lock()
                 .map_err(|_| anyhow::anyhow!("upload commit lock is poisoned"))?;
-            if db.complete_deleted_upload(&record.metadata.remote_id, &uploaded)? {
+            if confirmed && db.complete_deleted_upload(&record.metadata.remote_id, &uploaded)? {
                 return Ok(true);
             }
             let committed = match db.commit_timed_upload(
@@ -247,13 +248,17 @@ pub fn recover_dirty_record<B: CloudBackend>(
             ) {
                 Ok(committed) => committed,
                 Err(err) => {
-                    if !db.complete_deleted_upload(&record.metadata.remote_id, &uploaded)? {
+                    if confirmed
+                        && !db.complete_deleted_upload(&record.metadata.remote_id, &uploaded)?
+                    {
                         db.queue_remote_delete(&uploaded.remote_id, &record.metadata.path)?;
                     }
                     return Err(err);
                 }
             };
-            if committed.cloud_remote_id.as_deref() != Some(uploaded.remote_id.as_str()) {
+            if confirmed
+                && committed.cloud_remote_id.as_deref() != Some(uploaded.remote_id.as_str())
+            {
                 db.queue_remote_delete(&uploaded.remote_id, &record.metadata.path)?;
             }
             drop(_commit_guard);
@@ -417,8 +422,8 @@ pub(crate) fn recover_pending_delete_id<B: CloudBackend>(
         if let Some(upload_path) = &delete.upload_path
             && delete.upload_target_id.is_none()
         {
-            // After a lost acknowledgement/restart an unbound upload may already
-            // exist remotely. Finish/resume that claimed generation to obtain its ID.
+            // A lost acknowledgement is ambiguous even if a lookup returns the
+            // expected bytes. Only a confirmed create can settle this deletion.
             // Same-path uploads stay blocked until this tombstone is retired.
             let source = delete.upload_cache_path.as_ref().ok_or_else(|| {
                 anyhow::anyhow!("interrupted deleted upload has no retained cache")
@@ -426,7 +431,7 @@ pub(crate) fn recover_pending_delete_id<B: CloudBackend>(
             let local_id = delete.local_id.as_deref().ok_or_else(|| {
                 anyhow::anyhow!("interrupted deleted upload has no local identity")
             })?;
-            let uploaded = CreateClaim {
+            let receipt = CreateClaim {
                 db,
                 local_id,
                 path: upload_path,
@@ -434,6 +439,9 @@ pub(crate) fn recover_pending_delete_id<B: CloudBackend>(
                 deleting: true,
             }
             .upload_cache(backend, &mut |_, _| Ok(()))?;
+            let UploadReceipt::Provider(uploaded) = receipt else {
+                anyhow::bail!("cannot delete a reconciled cloud item");
+            };
             db.complete_deleted_upload(local_id, &uploaded)?;
             delete = db
                 .pending_delete_for_local_id(local_id)?

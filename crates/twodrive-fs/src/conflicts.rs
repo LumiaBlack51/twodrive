@@ -45,8 +45,8 @@ pub(crate) fn preserve_conflict_copy<B: CloudBackend>(
         on_progress(done, total)
     });
     drop(activity);
-    let conflict = result?;
-    if db.complete_deleted_upload(&original.metadata.remote_id, &conflict)? {
+    let (conflict, confirmed) = result?.into_parts();
+    if confirmed && db.complete_deleted_upload(&original.metadata.remote_id, &conflict)? {
         return Ok(conflict);
     }
     let latest_original = match &original.cloud_remote_id {
@@ -56,13 +56,14 @@ pub(crate) fn preserve_conflict_copy<B: CloudBackend>(
     let _guard = crate::recovery::upload_commit_lock()
         .lock()
         .map_err(|_| anyhow::anyhow!("upload commit lock is poisoned"))?;
-    if db.complete_deleted_upload(&original.metadata.remote_id, &conflict)? {
+    if confirmed && db.complete_deleted_upload(&original.metadata.remote_id, &conflict)? {
         return Ok(conflict);
     }
     let winner = latest_original
         .as_ref()
         .filter(|_| original.cloud_remote_id.is_some());
     if !db.complete_conflict_upload(original, &conflict, cache_path, winner)?
+        && confirmed
         && !db.complete_deleted_upload(&original.metadata.remote_id, &conflict)?
     {
         db.queue_remote_delete(&conflict.remote_id, &conflict_path)?;

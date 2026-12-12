@@ -14,6 +14,22 @@ impl std::fmt::Display for NameCollision {
 }
 impl std::error::Error for NameCollision {}
 
+/// Matching bytes can settle a live local edit. Only a response to a write
+/// can identify a remote object for destructive cleanup.
+pub(crate) enum UploadReceipt {
+    Provider(MetadataEntry),
+    Reconciled(MetadataEntry),
+}
+
+impl UploadReceipt {
+    pub fn into_parts(self) -> (MetadataEntry, bool) {
+        match self {
+            Self::Provider(entry) => (entry, true),
+            Self::Reconciled(entry) => (entry, false),
+        }
+    }
+}
+
 pub(crate) struct CreateClaim<'a> {
     pub db: &'a Database,
     pub local_id: &'a str,
@@ -29,7 +45,11 @@ impl CreateClaim<'_> {
         source: &mut R,
         occupied: Option<MetadataEntry>,
         send: impl FnOnce(&mut R) -> anyhow::Result<MetadataEntry>,
-    ) -> anyhow::Result<MetadataEntry> {
+    ) -> anyhow::Result<UploadReceipt> {
+        anyhow::ensure!(
+            !self.deleting || occupied.is_none(),
+            "unconfirmed create at deletion target; retaining pending deletion"
+        );
         let mut hash = Sha256::new();
         source.rewind()?;
         let size = std::io::copy(source, &mut hash)?;
@@ -55,7 +75,7 @@ impl CreateClaim<'_> {
                 self.db
                     .reject_create_intent(self.local_id, self.path, self.cache, &digest)?;
             }
-            return result;
+            return result.map(UploadReceipt::Provider);
         };
         if remote.is_dir
             || remote.size != size
@@ -95,14 +115,14 @@ impl CreateClaim<'_> {
                 )?,
             "uncertain upload changed during reconciliation"
         );
-        Ok(remote)
+        Ok(UploadReceipt::Reconciled(remote))
     }
 
     pub fn upload_cache<B: CloudBackend>(
         &self,
         backend: &B,
         progress: &mut dyn FnMut(u64, u64) -> anyhow::Result<()>,
-    ) -> anyhow::Result<MetadataEntry> {
+    ) -> anyhow::Result<UploadReceipt> {
         let occupied = backend.get_metadata_by_path(self.path)?;
         let gate = crate::snapshot::CacheGate::acquire(self.cache)?;
         let mut snapshot = gate
