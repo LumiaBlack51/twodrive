@@ -4,6 +4,10 @@
 
 User-facing highlights moved from the former README. Releases hold published assets and verification notes; [debian/changelog](debian/changelog) retains package history. These entries describe changes at release time, not fresh test results or a guarantee of current behavior.
 
+## 0.2.33 — Stop stalled downloads and sync requests
+
+A download stops on an empty response or a range at the wrong offset. A sync that encounters a repeated page keeps its previous cursor. Recovery now looks up queued deletions and folder children directly. A pin policy check skips updates to unchanged files.
+
 ## 0.2.32 — Keep both versions when a new upload meets a cloud file
 
 TwoDrive protects an existing cloud file if another device used the same name while you were offline. A replacement rename now downloads an online-only source before it can queue a deletion. If the download fails, the rename stops and leaves both files in place. A remote deletion that races a local edit is rechecked after the local work settles. See [#108](https://github.com/LumiaBlack51/twodrive/issues/108).
