@@ -59,31 +59,21 @@ pub(crate) fn preserve_conflict_copy<B: CloudBackend>(
     if db.complete_deleted_upload(&original.metadata.remote_id, &conflict)? {
         return Ok(conflict);
     }
-    if original.cloud_remote_id.is_none() || latest_original.is_none() {
-        if !db.complete_missing_conflict_upload(original, &conflict, cache_path)?
-            && !db.complete_deleted_upload(&original.metadata.remote_id, &conflict)?
-        {
-            db.queue_remote_delete(&conflict.remote_id, &conflict_path)?;
-        } else if let Some(winner) = latest_original
-            && db.get_by_path(&original.metadata.path)?.is_none()
-            && db.get_by_cloud_remote_id(&winner.remote_id)?.is_none()
-        {
-            // The conflict copy already owns this cache. Import the independent
-            // cloud item without ever binding it to the offline local record.
-            db.upsert_metadata(&winner)?;
-        }
-        return Ok(conflict);
-    }
-    if db.get_by_remote_id(&original.metadata.remote_id)?.is_none() {
+    let winner = latest_original
+        .as_ref()
+        .filter(|_| original.cloud_remote_id.is_some());
+    if !db.complete_conflict_upload(original, &conflict, cache_path, winner)?
+        && !db.complete_deleted_upload(&original.metadata.remote_id, &conflict)?
+    {
         db.queue_remote_delete(&conflict.remote_id, &conflict_path)?;
-        return Ok(conflict);
+    } else if original.cloud_remote_id.is_none()
+        && let Some(winner) = latest_original
+        && db.get_by_path(&original.metadata.path)?.is_none()
+        && db.get_by_cloud_remote_id(&winner.remote_id)?.is_none()
+    {
+        // Import an independent occupant only after the old row retired.
+        db.upsert_metadata(&winner)?;
     }
-    db.upsert_metadata(&conflict)?;
-    db.mark_cached(&conflict.remote_id, cache_path)?;
-    // The conflict copy now owns the local bytes. Release the original's
-    // protected conflict state before importing the winning cloud version.
-    db.mark_online_only(&original.metadata.remote_id)?;
-    db.upsert_metadata(&latest_original.expect("existing original was checked above"))?;
     Ok(conflict)
 }
 

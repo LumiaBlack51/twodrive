@@ -1286,3 +1286,78 @@ fn deleting_an_unconfirmed_create_does_not_remove_an_independent_remote() {
     assert_eq!(test.db.pending_deletes().unwrap().len(), 1);
     assert_eq!(std::fs::read(&test.cache).unwrap(), EDIT);
 }
+
+fn conflict_ack_after_edit(bound: bool, replace: bool) {
+    let name = format!("conflict-ack-{bound}-{replace}");
+    let test = if bound {
+        Test::new(&name)
+    } else {
+        let test = Test::unbound(&name);
+        test.backend
+            .upload(ORIGINAL, b"other device".to_vec())
+            .unwrap();
+        test
+    };
+    test.db.mark_state(LOCAL, FileState::Conflict).unwrap();
+    let db = Database::new(test.db.path());
+    let cache = if replace {
+        test.root.join("replacement")
+    } else {
+        test.cache.clone()
+    };
+    let newer = cache.clone();
+    *test.backend.on_ack.lock().unwrap() = Some(Box::new(move |_| {
+        if replace {
+            std::fs::write(&newer, vec![b'X'; EDIT.len()]).unwrap();
+            db.create_local_file("local-upload-source", "/temp", &newer)
+                .unwrap();
+            db.mark_dirty_with_size("local-upload-source", EDIT.len() as u64)
+                .unwrap();
+            db.replace_file_locally("local-upload-source", LOCAL, ORIGINAL)
+                .unwrap();
+        } else {
+            let old = db.get_by_remote_id(LOCAL).unwrap().unwrap();
+            assert!(db.begin_cached_write(&old).unwrap());
+            std::fs::write(&newer, vec![b'X'; EDIT.len()]).unwrap();
+            db.mark_dirty_with_size(LOCAL, EDIT.len() as u64).unwrap();
+        }
+    }));
+    assert_eq!(recover_dirty_uploads(&test.db, &test.backend).unwrap(), 1);
+    let copy = test.conflict();
+    assert_eq!(
+        test.backend
+            .download(copy.cloud_remote_id.as_deref().unwrap())
+            .unwrap(),
+        EDIT
+    );
+    if bound {
+        test.db.prune_cache(0).unwrap();
+    } else {
+        // Explicitly deleting the conflict copy must not unlink the original.
+        test.db.queue_pending_delete(&copy).unwrap();
+        assert_eq!(
+            crate::recover_pending_deletes(&test.db, &test.backend).unwrap(),
+            1
+        );
+    }
+    let reopened = Database::new(test.db.path());
+    let current = reopened.get_by_remote_id(LOCAL).unwrap().unwrap();
+    assert_eq!(current.state, FileState::Dirty);
+    assert_eq!(current.cache_path.as_ref(), Some(&cache));
+    assert_eq!(std::fs::read(&cache).unwrap(), vec![b'X'; EDIT.len()]);
+    assert_ne!(copy.cache_path.as_ref(), Some(&cache));
+    assert!(reopened.begin_upload(&current).unwrap());
+}
+
+#[test]
+fn late_conflict_ack_preserves_reopened_original_during_prune() {
+    conflict_ack_after_edit(true, false);
+}
+#[test]
+fn late_conflict_ack_preserves_atomic_replacement() {
+    conflict_ack_after_edit(true, true);
+}
+#[test]
+fn late_conflict_ack_never_gives_deletion_the_new_edits_cache() {
+    conflict_ack_after_edit(false, false);
+}
