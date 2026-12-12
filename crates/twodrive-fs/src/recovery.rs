@@ -341,7 +341,10 @@ pub fn recover_pending_deletes<B: CloudBackend>(
     let pending = db.pending_deletes()?;
     let mut recovered = 0;
     for delete in pending {
-        match recover_pending_delete_id(db, backend, &delete.remote_id) {
+        if !delete.retry_due(twodrive_core::now_unix()) {
+            continue;
+        }
+        match recover_queued_delete(db, backend, &delete) {
             Ok(true) => recovered += 1,
             Ok(false) => {}
             Err(err) => {
@@ -360,26 +363,40 @@ pub(crate) fn recover_pending_delete_id<B: CloudBackend>(
     backend: &B,
     delete_id: &str,
 ) -> anyhow::Result<bool> {
-    let Some(delete) = db
-        .pending_deletes()?
-        .into_iter()
-        .find(|delete| delete.remote_id == delete_id)
-    else {
+    let Some(queued) = db.pending_delete_by_id(delete_id)? else {
         return Ok(false);
     };
-    let lock = item_sync_lock(delete.local_id.as_deref().unwrap_or(delete_id));
+    recover_queued_delete(db, backend, &queued)
+}
+
+pub(crate) fn recover_queued_delete<B: CloudBackend>(
+    db: &Database,
+    backend: &B,
+    queued: &twodrive_core::PendingDelete,
+) -> anyhow::Result<bool> {
+    let delete_id = queued.remote_id.as_str();
+    let lock = item_sync_lock(queued.local_id.as_deref().unwrap_or(delete_id));
     let _guard = lock
         .lock()
         .map_err(|_| anyhow::anyhow!("item sync lock is poisoned"))?;
-    // An upload may have acknowledged or another worker may have drained this
-    // entry while we waited. Its result is authoritative, not the first snapshot.
-    let Some(mut delete) = db
-        .pending_deletes()?
-        .into_iter()
-        .find(|delete| delete.remote_id == delete_id)
-    else {
+    // The enumerated row selects a lock, never the action. A concurrent upload
+    // can have supplied a receipt, or another worker drained or replaced it.
+    let Some(mut delete) = db.pending_delete_by_id(delete_id)? else {
         return Ok(false);
     };
+    let acknowledged = queued.cloud_remote_id.is_none()
+        && queued.upload_path.is_some()
+        && delete.upload_path.is_none()
+        && delete.uploaded_path.is_some();
+    if queued.local_id != delete.local_id
+        || queued.path != delete.path
+        || queued.queued_unix != delete.queued_unix
+        || queued.cache_path != delete.cache_path
+        || queued.upload_cache_path != delete.upload_cache_path
+        || (!acknowledged && queued.cloud_remote_id != delete.cloud_remote_id)
+    {
+        return Ok(false);
+    }
     if !delete.retry_due(twodrive_core::now_unix()) {
         return Ok(false);
     }

@@ -147,6 +147,12 @@ impl Database {
                 &format!("ALTER TABLE {table} ADD COLUMN {column} TEXT"),
             )?;
         }
+        // Old databases acquire local_id in the migration immediately above.
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_pending_deletes_local
+             ON pending_deletes(local_id, queued_unix, path) WHERE local_id IS NOT NULL",
+            [],
+        )?;
         conn.execute(
             "UPDATE pending_deletes SET cloud_remote_id = remote_id
              WHERE local_id IS NULL AND cloud_remote_id IS NULL AND remote_id NOT LIKE 'local-upload-%'",
