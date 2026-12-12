@@ -32,6 +32,8 @@ use twodrive_backend::DeltaResult;
 mod deletion_tests;
 #[path = "office_owner_tests.rs"]
 mod office_owner_tests;
+#[path = "replacement_tests.rs"]
+mod replacement_tests;
 
 #[derive(Debug)]
 struct FailingBackend {
