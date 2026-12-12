@@ -1944,6 +1944,7 @@ dependencies = [
  "libc",
  "rusqlite",
  "serde_json",
+ "sha2",
  "twodrive-backend",
  "twodrive-core",
 ]

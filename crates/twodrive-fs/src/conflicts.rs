@@ -33,37 +33,44 @@ pub(crate) fn preserve_conflict_copy<B: CloudBackend>(
         conflict_path.rsplit('/').next().unwrap_or(""),
         Some(original.metadata.size),
     );
-    let result = backend.upload_file_with_version(
-        &conflict_path,
-        cache_path,
-        None,
-        None,
-        &mut |done, total| {
-            activity.set_progress(done, Some(total));
-            on_progress(done, total)
-        },
-    );
+    let result = crate::create_upload::CreateClaim {
+        db,
+        local_id: &original.metadata.remote_id,
+        path: &conflict_path,
+        cache: cache_path,
+        deleting: false,
+    }
+    .upload_cache(backend, &mut |done, total| {
+        activity.set_progress(done, Some(total));
+        on_progress(done, total)
+    });
     drop(activity);
     let conflict = result?;
     if db.complete_deleted_upload(&original.metadata.remote_id, &conflict)? {
         return Ok(conflict);
     }
-    let cloud_remote_id = original
-        .cloud_remote_id
-        .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("local-only item cannot have an etag conflict"))?;
-    let latest_original = backend.get_metadata(cloud_remote_id)?;
+    let latest_original = match &original.cloud_remote_id {
+        Some(id) => backend.get_metadata(id)?,
+        None => backend.get_metadata_by_path(&original.metadata.path)?,
+    };
     let _guard = crate::recovery::upload_commit_lock()
         .lock()
         .map_err(|_| anyhow::anyhow!("upload commit lock is poisoned"))?;
     if db.complete_deleted_upload(&original.metadata.remote_id, &conflict)? {
         return Ok(conflict);
     }
-    if latest_original.is_none() {
+    if original.cloud_remote_id.is_none() || latest_original.is_none() {
         if !db.complete_missing_conflict_upload(original, &conflict, cache_path)?
             && !db.complete_deleted_upload(&original.metadata.remote_id, &conflict)?
         {
             db.queue_remote_delete(&conflict.remote_id, &conflict_path)?;
+        } else if let Some(winner) = latest_original
+            && db.get_by_path(&original.metadata.path)?.is_none()
+            && db.get_by_cloud_remote_id(&winner.remote_id)?.is_none()
+        {
+            // The conflict copy already owns this cache. Import the independent
+            // cloud item without ever binding it to the offline local record.
+            db.upsert_metadata(&winner)?;
         }
         return Ok(conflict);
     }

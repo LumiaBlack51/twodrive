@@ -12,6 +12,7 @@ use twodrive_core::{
 use crate::activity::ActivityGuard;
 use crate::cache_io::has_existing_cache;
 use crate::conflicts::{preserve_conflict_copy, record_upload_etag, record_upload_remote_id};
+use crate::create_upload::{CreateClaim, NameCollision};
 use crate::locks::item_sync_lock;
 use crate::upload_queue::{UploadCommand, UploadQueue};
 
@@ -128,6 +129,7 @@ pub fn recover_dirty_record<B: CloudBackend>(
         };
     }
 
+    let mut occupied = None;
     // A backup-style save moves the old local record before its cloud move
     // finishes. Uploading by path now would reuse that old cloud identity;
     // deleting the backup would subsequently delete the newly saved file.
@@ -149,6 +151,8 @@ pub fn recover_dirty_record<B: CloudBackend>(
                 return Ok(false);
             };
             record = adopted;
+        } else {
+            occupied = Some(remote);
         }
     }
 
@@ -162,16 +166,31 @@ pub fn recover_dirty_record<B: CloudBackend>(
         &record.metadata.name,
         Some(record.metadata.size),
     );
-    let uploaded_result = backend.upload_file_with_version(
-        &record.metadata.path,
-        &cache_path,
-        record_upload_remote_id(&record),
-        record_upload_etag(&record).as_deref(),
-        &mut |done, total| {
-            activity.set_progress(done, Some(total));
-            on_progress(done, total)
-        },
-    );
+    let mut send = |_source: &mut std::fs::File| {
+        backend.upload_file_with_version(
+            &record.metadata.path,
+            &cache_path,
+            record_upload_remote_id(&record),
+            record_upload_etag(&record).as_deref(),
+            &mut |done, total| {
+                activity.set_progress(done, Some(total));
+                on_progress(done, total)
+            },
+        )
+    };
+    let mut snapshot = fs::File::open(&cache_path)?;
+    let uploaded_result = if record.cloud_remote_id.is_none() {
+        CreateClaim {
+            db,
+            local_id: &record.metadata.remote_id,
+            path: &record.metadata.path,
+            cache: &cache_path,
+            deleting: false,
+        }
+        .upload(backend, &mut snapshot, occupied, send)
+    } else {
+        send(&mut snapshot)
+    };
     drop(activity);
     match uploaded_result {
         Ok(uploaded) => {
@@ -221,7 +240,7 @@ pub fn recover_dirty_record<B: CloudBackend>(
                 } else {
                     false
                 };
-            if backend.is_conflict_error(&err) || missing_target {
+            if err.is::<NameCollision>() || backend.is_conflict_error(&err) || missing_target {
                 if !db.mark_upload_conflict(&record)? {
                     return Ok(false);
                 }
@@ -359,16 +378,17 @@ pub(crate) fn recover_pending_delete_id<B: CloudBackend>(
             let source = delete.upload_cache_path.as_ref().ok_or_else(|| {
                 anyhow::anyhow!("interrupted deleted upload has no retained cache")
             })?;
-            let uploaded = backend.upload_file_with_version(
-                upload_path,
-                source,
-                None,
-                None,
-                &mut |_, _| Ok(()),
-            )?;
             let local_id = delete.local_id.as_deref().ok_or_else(|| {
                 anyhow::anyhow!("interrupted deleted upload has no local identity")
             })?;
+            let uploaded = CreateClaim {
+                db,
+                local_id,
+                path: upload_path,
+                cache: source,
+                deleting: true,
+            }
+            .upload_cache(backend, &mut |_, _| Ok(()))?;
             db.complete_deleted_upload(local_id, &uploaded)?;
             delete = db
                 .pending_delete_for_local_id(local_id)?

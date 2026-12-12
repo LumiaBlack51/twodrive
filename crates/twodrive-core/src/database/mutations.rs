@@ -502,8 +502,9 @@ impl Database {
         tx.execute(
             r#"
             INSERT INTO pending_deletes(remote_id, path, cache_path, queued_unix, local_id,
-                cloud_remote_id, upload_path, upload_target_id, upload_cache_path)
-            VALUES (?1, ?2, ?3, ?4, ?1, ?5, ?6, ?7, ?8)
+                cloud_remote_id, upload_path, upload_target_id, upload_cache_path, upload_create_sha256)
+            VALUES (?1, ?2, ?3, ?4, ?1, ?5, ?6, ?7, ?8,
+                (SELECT upload_create_sha256 FROM files WHERE remote_id=?1 AND upload_path=?6 AND upload_cache_path=?8))
             ON CONFLICT(remote_id) DO UPDATE SET
                 path = excluded.path,
                 cache_path = excluded.cache_path,
@@ -512,7 +513,8 @@ impl Database {
                 cloud_remote_id = excluded.cloud_remote_id,
                 upload_path = excluded.upload_path,
                 upload_target_id = excluded.upload_target_id,
-                upload_cache_path = excluded.upload_cache_path
+                upload_cache_path = excluded.upload_cache_path,
+                upload_create_sha256 = excluded.upload_create_sha256
             "#,
             params![
                 record.metadata.remote_id,
@@ -718,7 +720,9 @@ impl Database {
             return Ok(false);
         }
         Ok(self.connect()?.execute(
-            "UPDATE files SET upload_path = ?2, upload_target_id = NULL, upload_cache_path = ?3
+            "UPDATE files SET upload_path = ?2, upload_target_id = NULL, upload_cache_path = ?3,
+                upload_create_sha256 = CASE WHEN upload_path=?2 AND upload_cache_path=?3
+                    AND upload_target_id IS NULL THEN upload_create_sha256 END
              WHERE remote_id = ?1 AND state = 'conflict' AND path = ?4
                  AND cache_path IS ?3 AND etag = ?5",
             params![
