@@ -273,3 +273,65 @@ fn path_truncate_cold_file_only_hydrates_for_nonzero_prefix() {
         );
     }
 }
+
+#[test]
+fn path_truncate_failed_set_len_restores_pending_upload_without_restart() {
+    let (mut test, ino, cache) = offline_edit("resize-failed-len");
+    let before = test.fs.record_for_ino(ino).unwrap();
+    // u64::MAX cannot be represented by off_t, so this never allocates space.
+    let err = test.fs.truncate_without_handle(ino, u64::MAX).unwrap_err();
+    assert!(err.is::<io::Error>());
+    let row = test.fs.record_for_ino(ino).unwrap();
+    assert_eq!(row.state, FileState::Dirty);
+    assert_eq!(row.metadata, before.metadata);
+    assert_eq!(row.cache_path, before.cache_path);
+    assert_eq!(test.fs.db.release_path(PATH).unwrap(), 0);
+    assert_eq!(fs::read(&cache).unwrap(), b"NEW!!extra");
+    assert!(test.fs.upload_pool.sender.pending.lock().unwrap()["upload:file-readme"]);
+    assert!(
+        recover_dirty_record(&test.fs.db, test.fs.backend.as_ref(), row, &mut |_, _| Ok(
+            ()
+        ))
+        .unwrap()
+    );
+    let uploaded = test.fs.backend.get_metadata_by_path(PATH).unwrap().unwrap();
+    assert_eq!(
+        test.fs.backend.download(&uploaded.remote_id).unwrap(),
+        b"NEW!!extra"
+    );
+}
+
+#[test]
+fn path_truncate_failed_sync_hands_changed_bytes_to_live_recovery() {
+    let (mut test, ino, cache) = offline_edit("resize-failed-sync");
+    let error = test
+        .fs
+        .resize_path(ino, 5, |step| {
+            if step == ResizeStep::Sync {
+                return Err(io::Error::from_raw_os_error(libc::EIO).into());
+            }
+            Ok(())
+        })
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<io::Error>().unwrap().raw_os_error(),
+        Some(libc::EIO)
+    );
+    let row = test.fs.record_for_ino(ino).unwrap();
+    assert_eq!(row.state, FileState::Dirty);
+    assert_eq!(row.metadata.size, 5);
+    assert_eq!(test.fs.db.release_path(PATH).unwrap(), 0);
+    assert_eq!(fs::read(&cache).unwrap(), b"NEW!!");
+    assert!(test.fs.upload_pool.sender.pending.lock().unwrap()["upload:file-readme"]);
+    assert!(
+        recover_dirty_record(&test.fs.db, test.fs.backend.as_ref(), row, &mut |_, _| Ok(
+            ()
+        ))
+        .unwrap()
+    );
+    let uploaded = test.fs.backend.get_metadata_by_path(PATH).unwrap().unwrap();
+    assert_eq!(
+        test.fs.backend.download(&uploaded.remote_id).unwrap(),
+        b"NEW!!"
+    );
+}

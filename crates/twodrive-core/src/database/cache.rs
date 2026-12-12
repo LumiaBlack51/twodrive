@@ -60,6 +60,43 @@ impl Database {
         )? == 1)
     }
 
+    /// Restore the inspected generation only when set_len failed without
+    /// changing its bytes. Respect pin/release decisions made during the claim.
+    pub fn cancel_path_resize(&self, record: &FileRecord, cache: &Path) -> anyhow::Result<()> {
+        let changed = self.connect()?.execute(
+            "UPDATE files SET cache_path = ?1,
+                state = CASE
+                    WHEN ?2 IN ('cached', 'pinned', 'online_only', 'hydrating') THEN
+                        CASE WHEN pin_explicit = 1 OR pin_origin_remote_id IS NOT NULL
+                             THEN CASE WHEN ?1 IS NULL THEN 'hydrating' ELSE 'pinned' END
+                             WHEN ?1 IS NULL THEN 'online_only' ELSE 'cached' END
+                    ELSE ?2 END
+             WHERE remote_id = ?3 AND path = ?4 AND cache_path = ?5 AND state = ?6
+               AND cloud_remote_id IS ?7 AND etag = ?8 AND size = ?9 AND modified_unix = ?10",
+            params![
+                record
+                    .cache_path
+                    .as_ref()
+                    .map(|path| path.to_string_lossy()),
+                record.state.as_str(),
+                record.metadata.remote_id,
+                record.metadata.path,
+                cache.to_string_lossy(),
+                if self.excludes_upload(record) {
+                    "local_only"
+                } else {
+                    "writing"
+                },
+                record.cloud_remote_id,
+                record.metadata.etag,
+                record.metadata.size as i64,
+                record.metadata.modified_unix,
+            ],
+        )?;
+        anyhow::ensure!(changed == 1, "truncate target changed before rollback");
+        Ok(())
+    }
+
     /// Publish only the claim made before set_len. Never expose the modified
     /// bytes as clean, even between transactions or after an interrupted sync.
     pub fn finish_path_resize(
