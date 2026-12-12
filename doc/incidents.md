@@ -1,5 +1,38 @@
 # TwoDrive 故障记录
 
+## TD-20261212-08：Windows 预览构建在 Flutter 解压阶段中断
+
+- 日期：2026-12-12。状态：已定位，等待托管复验。
+- 影响版本与环境：[main PR #110](https://github.com/LumiaBlack51/twodrive/actions/runs/48991820115/job/150687908834) 与 [dev PR #109](https://github.com/LumiaBlack51/twodrive/actions/runs/48991657920/job/150687399881) 的 Windows dual preview。与 TD-20261006-04 的编译错误触发阶段不同。
+
+### 症状与影响
+
+Windows 预览包未进入编译。独立的 Native checks (Windows) 另行核对。
+
+### 触发条件与复现
+
+两次 windows-latest 运行下载 Flutter SDK 后均在 setup.sh 第 54 行以状态 127 退出。
+
+### 根因与证据
+
+两份日志均报 `unzip: command not found`。flutter-action 在 Bash 中解压 zip，原工作流未提供该命令。
+
+### 解决办法与恢复操作
+
+安装 Flutter 前用 Bash 检查 unzip，缺失时通过 Chocolatey 安装。未更改用户机器或 Flutter 版本。
+
+### 验证结果与边界
+
+旧任务实际失败。修复后的托管任务待复验，未在本机模拟 Windows。
+
+### 防复发措施与后续
+
+在同一 shell 中执行 `unzip -v`，下载 SDK 前即可确认工具可用。
+
+### 交付记录
+
+随本次紧急修复提交，托管结果待补充。
+
 ## TD-20261212-01b：无句柄截断失败后，原待上传内容需要重启才恢复
 
 - 日期：2026-12-12（Asia/Shanghai）
