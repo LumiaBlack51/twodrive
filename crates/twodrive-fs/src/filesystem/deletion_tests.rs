@@ -305,19 +305,21 @@ fn deleted_upload_restart_recovers_before_and_after_lost_acknowledgement() {
             .unwrap();
         db.mark_dirty_with_size("local-upload-old", 22).unwrap();
         let old = db.get_by_remote_id("local-upload-old").unwrap().unwrap();
-        if cloud_accepted {
-            // Exercise the actual persisted create intent instead of simulating
-            // an unrelated object that happens to have the same path.
-            assert!(
-                !recover_dirty_record(&db, &backend, old.clone(), &mut |_, _| anyhow::bail!(
-                    "lost create receipt"
-                ))
-                .unwrap()
-            );
-            assert!(backend.get_metadata_by_path("/lock").unwrap().is_some());
+        assert!(db.begin_upload(&old).unwrap());
+        let late_receipt = if cloud_accepted {
+            use sha2::{Digest, Sha256};
+            let hash = format!("{:x}", Sha256::digest(fs::read(&cache).unwrap()));
+            db.record_create_intent("local-upload-old", "/lock", &cache, &hash, false)
+                .unwrap();
+            // Hold the response from the actual write until after recovery.
+            Some(
+                backend
+                    .upload_file_with_version("/lock", &cache, None, None, &mut |_, _| Ok(()))
+                    .unwrap(),
+            )
         } else {
-            assert!(db.begin_upload(&old).unwrap());
-        }
+            None
+        };
         db.queue_pending_delete(&old).unwrap();
         drop(db);
         let reopened = Database::new(root.join("db"));
@@ -335,6 +337,22 @@ fn deleted_upload_restart_recovers_before_and_after_lost_acknowledgement() {
             .unwrap();
         let new = reopened.get_by_path("/lock").unwrap().unwrap();
         assert!(!recover_dirty_record(&reopened, &backend, new, &mut |_, _| Ok(())).unwrap());
+        if let Some(receipt) = late_receipt {
+            // Even a genuine lost response is indistinguishable from an
+            // independent upload. Supply the late receipt before cleanup.
+            assert_eq!(recover_pending_deletes(&reopened, &backend).unwrap(), 0);
+            assert_eq!(
+                backend.download(&receipt.remote_id).unwrap(),
+                b"old durable generation"
+            );
+            assert!(cache.exists());
+            assert!(
+                reopened
+                    .complete_deleted_upload("local-upload-old", &receipt)
+                    .unwrap()
+            );
+            reopened.retry_pending_deletes().unwrap();
+        }
         assert_eq!(recover_pending_deletes(&reopened, &backend).unwrap(), 1);
         assert!(backend.get_metadata_by_path("/lock").unwrap().is_none());
         assert!(!cache.exists());

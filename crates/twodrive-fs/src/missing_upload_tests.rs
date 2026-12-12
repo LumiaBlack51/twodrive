@@ -1446,3 +1446,38 @@ fn late_conflict_ack_preserves_atomic_replacement() {
 fn late_conflict_ack_never_gives_deletion_the_new_edits_cache() {
     conflict_ack_after_edit(false, false);
 }
+
+#[test]
+fn persisted_create_intent_does_not_authorize_deleting_identical_content() {
+    use sha2::{Digest, Sha256};
+    let mut test = Test::unbound("independent-after-intent");
+    // The first request fails before the provider commits anything.
+    test.backend.fail_copy = true;
+    assert_eq!(recover_dirty_uploads(&test.db, &test.backend).unwrap(), 0);
+    let digest = format!("{:x}", Sha256::digest(EDIT));
+    assert!(
+        test.backend
+            .get_metadata_by_path(ORIGINAL)
+            .unwrap()
+            .is_none()
+    );
+    test.backend.fail_copy = false;
+    let other = test.backend.upload(ORIGINAL, EDIT.to_vec()).unwrap();
+    let local = test.db.get_by_remote_id(LOCAL).unwrap().unwrap();
+    test.db.queue_pending_delete(&local).unwrap();
+    let db = Database::new(test.db.path());
+    db.init().unwrap();
+    assert!(
+        db.has_create_intent(LOCAL, ORIGINAL, &test.cache, &digest, true)
+            .unwrap()
+    );
+    for _ in 0..2 {
+        db.retry_pending_deletes().unwrap();
+        let drained = crate::recover_pending_deletes(&db, &test.backend).unwrap();
+        assert_eq!(test.backend.download(&other.remote_id).unwrap(), EDIT);
+        assert_eq!(drained, 0);
+        let pending = db.pending_delete_for_local_id(LOCAL).unwrap().unwrap();
+        assert_eq!(pending.cloud_remote_id, None);
+        assert_eq!(std::fs::read(&test.cache).unwrap(), EDIT);
+    }
+}
