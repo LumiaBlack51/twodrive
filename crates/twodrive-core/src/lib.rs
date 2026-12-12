@@ -14,7 +14,7 @@ pub use config::{
 };
 pub use credentials::{TokenData, TokenStore};
 pub use database::cloud::{CloudIdentity, DownloadTask, IndexedItem};
-pub use database::{Database, OpenWriteClock};
+pub use database::{Database, OpenWriteClock, PathResize};
 pub use domain::{
     CoreError, DeleteFailureKind, FileRecord, FileState, MetadataEntry, PendingDelete,
     PendingMetadataKind, PendingMetadataOperation,

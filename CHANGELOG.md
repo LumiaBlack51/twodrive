@@ -4,6 +4,10 @@
 
 User-facing highlights moved from the former README. Releases hold published assets and verification notes; [debian/changelog](debian/changelog) retains package history. These entries describe changes at release time, not fresh test results or a guarantee of current behavior.
 
+## 0.2.31 — Protect unsynced edits when freeing space
+
+When an application changes a file’s length by path, TwoDrive now keeps the local copy protected through the write and restart recovery. For a normal synced file, a pending release can finish after the updated content is acknowledged and open references are gone. See [#107](https://github.com/LumiaBlack51/twodrive/issues/107).
+
 ## 0.2.18 — Cache retirement and automatic retention
 
 Superseded saves and clean remote versions enter a durable reclamation queue. Open readers/writers, upload claims and pending deletions defer removal; unknown cache and recovery files are preserved. The daemon now applies `cache.retain_for` (default 30 days) in its background maintenance cycle, with pin, in-progress and recent-access protection.
