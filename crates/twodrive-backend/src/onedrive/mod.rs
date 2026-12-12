@@ -416,14 +416,14 @@ impl CloudBackend for GraphBackend {
             let mut response =
                 self.get_range_with_retry(&url, start, end, &mut || on_progress(bytes_done))?;
 
-            let limit = response_limit(&response, start, end, size);
+            let stop = response_limit(&response, start, end, size)
+                .ok_or_else(|| anyhow::anyhow!("invalid_content_range"))?;
             loop {
                 on_progress(bytes_done)?;
                 let read = response.read(&mut buffer)?;
                 if read == 0 {
                     break;
                 }
-                let stop = limit.ok_or_else(|| anyhow::anyhow!("invalid_content_range"))?;
                 anyhow::ensure!(read as u64 <= stop - bytes_done, "invalid_content_length");
                 writer.write_all(&buffer[..read])?;
                 bytes_done += read as u64;
@@ -432,7 +432,7 @@ impl CloudBackend for GraphBackend {
             // A short, nonempty response resumes at the next byte. A 2xx
             // followed by immediate EOF cannot advance this range.
             anyhow::ensure!(bytes_done > start, "download_range_no_progress");
-            anyhow::ensure!(Some(bytes_done) == limit, "invalid_content_length");
+            anyhow::ensure!(bytes_done == stop, "invalid_content_length");
         }
 
         Ok(bytes_done)

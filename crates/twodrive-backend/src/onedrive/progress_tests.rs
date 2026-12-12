@@ -93,10 +93,10 @@ fn range(parts: &[&[u8]], size: u64) -> (anyhow::Result<u64>, Vec<u8>, Vec<Strin
     let mut bytes = Vec::new();
     let (result, requests) = serve(
         |i| {
+            let offset = parts.iter().take(i).map(|chunk| chunk.len()).sum::<usize>();
             let Some(body) = parts.get(i) else {
-                return Response::from_data(Vec::new()).with_status_code(206);
+                return partial(b"", &format!("bytes {offset}-{}/{size}", size - 1));
             };
-            let offset = parts[..i].iter().map(|chunk| chunk.len()).sum::<usize>();
             let end = offset + body.len() - 1;
             partial(body, &format!("bytes {offset}-{end}/{size}"))
         },
@@ -284,4 +284,70 @@ fn delta_rejects_bad_continuations_and_malformed_pages_without_disclosing_urls()
         assert_eq!(requests.len(), 1);
         assert!(!format!("{:?}", result.unwrap_err()).contains("PRIVATE"));
     }
+}
+
+#[test]
+fn invalid_range_headers_take_precedence_over_an_empty_body() {
+    for spec in ["bytes 2-3/4", "bytes 0-3/8", "bytes 0-4/4", "bad"] {
+        let mut bytes = Vec::new();
+        let (result, requests) = serve(
+            |_| partial(b"", spec),
+            |graph| graph.download_sized_to("PRIVATE_ID", 4, &mut bytes, &mut |_| Ok(())),
+        );
+        assert_eq!(requests, ["bytes=0-3"]);
+        assert_eq!(result.unwrap_err().to_string(), "invalid_content_range");
+        assert!(bytes.is_empty());
+    }
+}
+
+#[test]
+fn invalid_range_is_rejected_while_body_is_still_withheld() {
+    use std::io::BufRead;
+    use std::sync::mpsc;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let mut graph = browse::tests::backend(&server);
+    graph.test_endpoint = Some(format!("http://{}", listener.local_addr().unwrap()));
+    graph.client = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let (done, wait) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let client = scope.spawn(|| {
+            let result = graph.download_sized_to("PRIVATE_ID", 4, &mut Vec::new(), &mut |_| Ok(()));
+            let _ = done.send(result.map_err(|e| e.to_string()));
+        });
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut socket = loop {
+            match listener.accept() {
+                Ok((socket, _)) => break socket,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("test connection failed: {e}"),
+            }
+        };
+        socket.set_nonblocking(false).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        for line in std::io::BufReader::new(&socket).lines() {
+            if line.unwrap().is_empty() {
+                break;
+            }
+        }
+        socket.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-3/4\r\nContent-Length: 2\r\nConnection: close\r\n\r\n").unwrap();
+        let result = wait.recv_timeout(Duration::from_secs(3));
+        drop(socket);
+        client.join().unwrap();
+        assert_eq!(result, Ok(Err("invalid_content_range".into())));
+    });
+    let root = graph.upload_sessions_path.parent().unwrap().to_owned();
+    drop(graph);
+    fs::remove_dir_all(root).unwrap();
 }
