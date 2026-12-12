@@ -396,7 +396,9 @@ class StorageClient extends ChangeNotifier {
         ],
       ]);
       _process = p;
+      Timer? drainTimer;
       void disconnected(String message) {
+        drainTimer?.cancel();
         if (_disposed || !identical(_process, p) || !available) return;
         if (quitting && _pending.isEmpty) {
           // The final reply was consumed. A closed pipe cannot revoke it.
@@ -427,8 +429,15 @@ class StorageClient extends ChangeNotifier {
       p.stderr.drain<void>();
       unawaited(
         p.exitCode.then((code) {
-          if (!quitting) {
-            disconnected(tr('本地引擎已退出（{arg0}）。请重新启动客户端。', [code]));
+          if (_disposed || !identical(_process, p) || !available) return;
+          void exited() =>
+              disconnected(tr('本地引擎已退出（{arg0}）。请重新启动客户端。', [code]));
+          if (quitting) {
+            // A descendant can keep stdout open indefinitely. Only after
+            // engine exit, allow a short interval to drain a final reply.
+            drainTimer = Timer(const Duration(seconds: 1), exited);
+          } else {
+            exited();
           }
         }),
       );
@@ -1158,24 +1167,38 @@ class StorageClient extends ChangeNotifier {
     activity = tr('正在退出，正在收尾连接…');
     notifyListeners();
     try {
+      final unconfirmedEngine = available ? null : _process;
       if (available) {
         if (_restoringStartup && activeId != null) {
           await request('cancel', {'id': activeId});
         }
         await request('quit');
       }
-      updates.dispose();
       available = false;
       // The engine may close its pipe immediately after acknowledging quit.
       // That transport cleanup failure does not revoke the confirmed shutdown.
       try {
         await closeTransport().timeout(const Duration(seconds: 2));
       } catch (_) {}
+      if (unconfirmedEngine != null) {
+        // Losing the reply channel does not mean the process exited.
+        // Keep the UI and its update checker alive if this retry times out.
+        await unconfirmedEngine.exitCode.timeout(
+          const Duration(seconds: 2),
+          onTimeout: () => throw StateError(
+            uiText(
+              '本地引擎仍在运行，请稍后重试退出。',
+              'The local engine is still running. Try quitting again shortly.',
+            ),
+          ),
+        );
+      }
+      updates.dispose();
       return true;
     } catch (e) {
       quitting = false;
       activity = '';
-      error = '$e';
+      error = e is StateError ? e.message : '$e';
       notifyListeners();
       return false;
     }
