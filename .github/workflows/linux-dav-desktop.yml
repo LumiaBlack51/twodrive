@@ -177,6 +177,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: experiments/twodrive-dev -> target
+      - name: Ensure Flutter can extract its SDK in Git Bash
+        shell: bash
+        run: |
+          if ! command -v unzip >/dev/null; then
+            choco install unzip --yes --no-progress
+          fi
+          unzip -v
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: '3.41.8'

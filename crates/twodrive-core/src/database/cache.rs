@@ -13,11 +13,31 @@ impl Database {
     /// A worker merely starting this same dirty generation does not change
     /// that baseline; its later acknowledgement must leave Writing intact.
     pub fn begin_cached_write(&self, record: &FileRecord) -> anyhow::Result<bool> {
+        self.claim_write(record, record.cache_path.as_deref())
+    }
+
+    /// An explicit truncate to zero can install a fresh, empty cache without
+    /// downloading the old content. Other resizes must keep the inspected file.
+    pub fn begin_path_resize(
+        &self,
+        record: &FileRecord,
+        cache: &Path,
+        size: u64,
+    ) -> anyhow::Result<bool> {
+        if record.cache_path.as_deref() != Some(cache)
+            && !(size == 0 && record.cache_path.is_none())
+        {
+            return Ok(false);
+        }
+        self.claim_write(record, Some(cache))
+    }
+
+    fn claim_write(&self, record: &FileRecord, cache: Option<&Path>) -> anyhow::Result<bool> {
         Ok(self.connect()?.execute(
-            "UPDATE files SET state = ?8
+            "UPDATE files SET state = ?8, cache_path = ?9
              WHERE remote_id = ?1 AND cache_path IS ?2 AND cloud_remote_id IS ?3
                AND etag = ?4 AND (state = ?5 OR (?5 = 'dirty' AND state = 'uploading'))
-               AND size = ?6 AND modified_unix = ?7",
+               AND size = ?6 AND modified_unix = ?7 AND path = ?10 AND is_dir = 0",
             params![
                 record.metadata.remote_id,
                 record
@@ -33,9 +53,87 @@ impl Database {
                     "local_only"
                 } else {
                     "writing"
-                }
+                },
+                cache.map(|path| path.to_string_lossy()),
+                record.metadata.path,
             ],
         )? == 1)
+    }
+
+    /// Restore the inspected generation only when set_len failed without
+    /// changing its bytes. Respect pin/release decisions made during the claim.
+    pub fn cancel_path_resize(&self, record: &FileRecord, cache: &Path) -> anyhow::Result<()> {
+        let changed = self.connect()?.execute(
+            "UPDATE files SET cache_path = ?1,
+                state = CASE
+                    WHEN ?2 IN ('cached', 'pinned', 'online_only', 'hydrating') THEN
+                        CASE WHEN pin_explicit = 1 OR pin_origin_remote_id IS NOT NULL
+                             THEN CASE WHEN ?1 IS NULL THEN 'hydrating' ELSE 'pinned' END
+                             WHEN ?1 IS NULL THEN 'online_only' ELSE 'cached' END
+                    ELSE ?2 END
+             WHERE remote_id = ?3 AND path = ?4 AND cache_path = ?5 AND state = ?6
+               AND cloud_remote_id IS ?7 AND etag = ?8 AND size = ?9 AND modified_unix = ?10",
+            params![
+                record
+                    .cache_path
+                    .as_ref()
+                    .map(|path| path.to_string_lossy()),
+                record.state.as_str(),
+                record.metadata.remote_id,
+                record.metadata.path,
+                cache.to_string_lossy(),
+                if self.excludes_upload(record) {
+                    "local_only"
+                } else {
+                    "writing"
+                },
+                record.cloud_remote_id,
+                record.metadata.etag,
+                record.metadata.size as i64,
+                record.metadata.modified_unix,
+            ],
+        )?;
+        anyhow::ensure!(changed == 1, "truncate target changed before rollback");
+        Ok(())
+    }
+
+    /// Publish only the claim made before set_len. Never expose the modified
+    /// bytes as clean, even between transactions or after an interrupted sync.
+    pub fn finish_path_resize(
+        &self,
+        record: &FileRecord,
+        cache: &Path,
+        size: u64,
+        writer_open: bool,
+    ) -> anyhow::Result<()> {
+        let excluded = self.excludes_upload(record);
+        let state = if excluded {
+            FileState::LocalOnly
+        } else if writer_open {
+            FileState::Writing
+        } else {
+            FileState::Dirty
+        };
+        let changed = self.connect()?.execute(
+            "UPDATE files SET state = ?1, size = ?2, modified_unix = ?3, cache_accessed_unix = ?3
+             WHERE remote_id = ?4 AND path = ?5 AND cache_path = ?6 AND state = ?7
+               AND cloud_remote_id IS ?8 AND etag = ?9 AND size = ?10 AND modified_unix = ?11",
+            params![
+                state.as_str(),
+                i64::try_from(size)?,
+                now_unix(),
+                record.metadata.remote_id,
+                record.metadata.path,
+                cache.to_string_lossy(),
+                if excluded { "local_only" } else { "writing" },
+                record.cloud_remote_id,
+                record.metadata.etag,
+                record.metadata.size as i64,
+                record.metadata.modified_unix,
+            ],
+        )?;
+        anyhow::ensure!(changed == 1, "truncate target changed before publication");
+        Ok(())
     }
 
     /// Claim a truncating open before touching cache bytes. Publish its zero
