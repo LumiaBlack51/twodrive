@@ -14,6 +14,18 @@ impl Database {
         uploaded: &MetadataEntry,
         cache_path: &Path,
     ) -> anyhow::Result<bool> {
+        self.complete_conflict_upload(original, uploaded, cache_path, None)
+    }
+
+    /// Complete the copy and release its original cache in one writer
+    /// transaction. A bound winner keeps the original local identity.
+    pub fn complete_conflict_upload(
+        &self,
+        original: &FileRecord,
+        uploaded: &MetadataEntry,
+        cache_path: &Path,
+        winner: Option<&MetadataEntry>,
+    ) -> anyhow::Result<bool> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let present = tx.query_row(
@@ -37,13 +49,50 @@ impl Database {
             copy_id != original.metadata.remote_id,
             "recovery copy reused the missing identity"
         );
-        tx.execute(
-            "INSERT OR IGNORE INTO retired_cache(cache_path)
+        // The acknowledgement may arrive after a same-size rewrite, an
+        // atomic save or a rename. Check the claimed generation while holding
+        // the same write transaction that will hand off the cache.
+        let current: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM files f WHERE remote_id = ?1 AND state = 'conflict'
+               AND cache_path IS ?2 AND cloud_remote_id IS ?3
+               AND size = ?4 AND modified_unix = ?5 AND etag = ?6
+               AND upload_path = ?7 AND upload_cache_path IS ?2 AND upload_target_id IS NULL
+               AND NOT EXISTS(SELECT 1 FROM pending_metadata_operations WHERE local_id = ?1)
+               AND (path = ?8 OR EXISTS(SELECT 1 FROM pending_metadata_operations op
+                   JOIN files parent ON parent.remote_id = op.local_id
+                   WHERE parent.is_dir = 1 AND substr(f.path,1,length(parent.path)+1) = parent.path || '/')))",
+            params![original.metadata.remote_id, cache_path.to_string_lossy(), original.cloud_remote_id,
+                original.metadata.size as i64, original.metadata.modified_unix, original.metadata.etag,
+                uploaded.path, original.metadata.path],
+            |row| row.get(0),
+        )?;
+        let retained: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM files WHERE (cache_path=?1 AND (remote_id<>?2 OR NOT ?3))
+               OR (upload_cache_path=?1 AND remote_id<>?2))
+               OR EXISTS(SELECT 1 FROM pending_deletes WHERE cache_path=?1 OR upload_cache_path=?1)",
+            params![cache_path.to_string_lossy(), original.metadata.remote_id, current],
+            |row| row.get(0),
+        )?;
+        if retained {
+            anyhow::ensure!(!current, "conflict cache has a second live owner");
+            // This name now points at newer bytes. A cloud receipt must not
+            // let pruning or deleting the copy remove another file's cache.
+            tx.execute(
+                "INSERT OR IGNORE INTO files(remote_id, cloud_remote_id, path, parent_path, name,
+                    is_dir, size, modified_unix, etag, state, local_mode)
+                 SELECT ?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8, 'online_only', ?9
+                 WHERE NOT EXISTS(SELECT 1 FROM pending_deletes WHERE cloud_remote_id=?2 OR remote_id=?2)",
+                params![copy_id, uploaded.remote_id, uploaded.path, uploaded.parent_path,
+                    uploaded.name, uploaded.size as i64, uploaded.modified_unix, uploaded.etag, original.local_mode],
+            )?;
+        } else {
+            tx.execute(
+                "INSERT OR IGNORE INTO retired_cache(cache_path)
              SELECT cache_path FROM files WHERE remote_id = ?1
                AND state IN ('cached', 'pinned') AND cache_path IS NOT NULL AND cache_path <> ?2",
-            params![copy_id, cache_path.to_string_lossy()],
-        )?;
-        let changed = tx.execute(
+                params![copy_id, cache_path.to_string_lossy()],
+            )?;
+            let changed = tx.execute(
             "INSERT INTO files(remote_id, cloud_remote_id, path, parent_path, name,
                 is_dir, size, modified_unix, etag, state, cache_path, cache_accessed_unix, local_mode)
              VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8, 'cached', ?9, ?10, ?11)
@@ -51,40 +100,48 @@ impl Database {
                 -- This ID may have been imported and renamed while the PUT
                 -- acknowledgement was in flight. Attach its bytes without
                 -- rolling back the copy's current name or ancestor moves.
-                size = excluded.size, modified_unix = excluded.modified_unix, etag = excluded.etag,
+                download_generation = files.download_generation + 1,
                 state = CASE WHEN files.pin_explicit = 1 OR files.pin_origin_remote_id IS NOT NULL
                     THEN 'pinned' ELSE 'cached' END,
                 cache_path = excluded.cache_path, cache_accessed_unix = excluded.cache_accessed_unix
              WHERE files.cloud_remote_id = excluded.cloud_remote_id
+               AND files.etag = excluded.etag AND files.size = excluded.size
                AND files.state IN ('online_only', 'cached', 'pinned', 'hydrating')",
             params![copy_id, uploaded.remote_id, uploaded.path, uploaded.parent_path,
                 uploaded.name, uploaded.size as i64, original.metadata.modified_unix,
                 uploaded.etag, cache_path.to_string_lossy(), now_unix(), original.local_mode],
         )?;
-        anyhow::ensure!(
-            changed == 1,
-            "recovery copy has a protected local generation"
-        );
-        tx.execute(
-            "DELETE FROM files WHERE remote_id = ?1 AND state = 'conflict'
-               AND cache_path IS ?2 AND cloud_remote_id IS ?3
-               AND size = ?4 AND modified_unix = ?5 AND etag = ?6
-               AND upload_path = ?7 AND upload_cache_path IS ?2 AND upload_target_id IS NULL
-               AND NOT EXISTS(SELECT 1 FROM pending_metadata_operations WHERE local_id = ?1)",
-            params![
-                original.metadata.remote_id,
-                cache_path.to_string_lossy(),
-                original.cloud_remote_id,
-                original.metadata.size as i64,
-                original.metadata.modified_unix,
-                original.metadata.etag,
-                uploaded.path
-            ],
-        )?;
+            anyhow::ensure!(
+                changed == 1,
+                "recovery copy has a protected local generation"
+            );
+        }
+        if current {
+            if let Some(winner) = winner {
+                anyhow::ensure!(
+                    original.cloud_remote_id.as_deref() == Some(&winner.remote_id),
+                    "conflict winner identity changed"
+                );
+                let changed = tx.execute(
+                    "UPDATE files SET state = CASE WHEN pin_explicit = 1 OR pin_origin_remote_id IS NOT NULL
+                         THEN 'hydrating' ELSE 'online_only' END,
+                         cache_path=NULL, cache_accessed_unix=NULL, download_generation=download_generation+1,
+                         size=?2, modified_unix=?3, etag=?4 WHERE remote_id=?1",
+                    params![original.metadata.remote_id, winner.size as i64, winner.modified_unix, winner.etag],
+                )?;
+                anyhow::ensure!(changed == 1, "conflict winner update rejected");
+            } else {
+                let removed = tx.execute(
+                    "DELETE FROM files WHERE remote_id=?1",
+                    [&original.metadata.remote_id],
+                )?;
+                anyhow::ensure!(removed == 1, "conflict retirement rejected");
+            }
+        }
         // If a newer local generation kept this row, retire just the failed
         // generation's acknowledged claim, never its newer cache or state.
         tx.execute(
-            "UPDATE files SET upload_path = NULL, upload_target_id = NULL, upload_cache_path = NULL
+            "UPDATE files SET upload_path = NULL, upload_target_id = NULL, upload_cache_path = NULL, upload_create_sha256 = NULL
              WHERE remote_id = ?1 AND upload_path = ?2 AND upload_cache_path IS ?3
                AND upload_target_id IS NULL",
             params![
@@ -95,6 +152,13 @@ impl Database {
         )?;
         tx.commit()?;
         self.recompute_pin_inheritance()?;
+        if current
+            && let Some(winner) = winner
+            && winner.path != original.metadata.path
+        {
+            // Let normal metadata import handle a simultaneous cloud move.
+            self.upsert_metadata(winner)?;
+        }
         Ok(true)
     }
 
@@ -161,7 +225,8 @@ impl Database {
                     SELECT 1 FROM files
                     WHERE path = ?1
                       AND remote_id <> ?2
-                      AND state IN ('local_only', 'writing', 'dirty', 'uploading', 'conflict')
+                      AND (state IN ('local_only', 'writing', 'dirty', 'uploading', 'conflict')
+                           OR pending_delta_delete_id = cloud_remote_id)
                 )
                 "#,
                 params![entry.path, local_id],
@@ -172,7 +237,8 @@ impl Database {
                 SELECT EXISTS(
                     SELECT 1 FROM files
                     WHERE remote_id = ?1
-                      AND state IN ('local_only', 'writing', 'dirty', 'uploading', 'conflict')
+                      AND (state IN ('local_only', 'writing', 'dirty', 'uploading', 'conflict')
+                           OR pending_delta_delete_id = cloud_remote_id)
                 )
                 "#,
                 params![local_id],
@@ -386,7 +452,7 @@ impl Database {
         tx.execute(
             r#"
             UPDATE files
-            SET upload_path = NULL, upload_target_id = NULL, upload_cache_path = NULL,
+            SET upload_path = NULL, upload_target_id = NULL, upload_cache_path = NULL, upload_create_sha256 = NULL,
                 cloud_remote_id = CASE
                     WHEN ?3 = 1 OR cloud_remote_id IS NULL THEN ?1
                     ELSE cloud_remote_id

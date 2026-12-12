@@ -1,5 +1,6 @@
 use super::Database;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use crate::paths::{cloud_name, normalize_cloud_path, parent_cloud_path};
@@ -7,6 +8,27 @@ use crate::{
     FileRecord, FileState, MetadataEntry, PendingDelete, PendingMetadataKind,
     PendingMetadataOperation, now_unix,
 };
+
+// Pin policy and cache access timestamps may change independently of content.
+fn same_replacement_version(earlier: &FileRecord, current: &FileRecord) -> bool {
+    earlier.metadata.path == current.metadata.path
+        && earlier.cloud_remote_id == current.cloud_remote_id
+        && earlier.metadata.etag == current.metadata.etag
+        && earlier.metadata.size == current.metadata.size
+        && earlier.metadata.modified_unix == current.metadata.modified_unix
+        && earlier.cache_path == current.cache_path
+        && (earlier.state == current.state
+            || matches!(
+                (earlier.state, current.state),
+                (
+                    FileState::Dirty | FileState::Uploading,
+                    FileState::Dirty | FileState::Uploading
+                ) | (
+                    FileState::Cached | FileState::Pinned,
+                    FileState::Cached | FileState::Pinned
+                )
+            ))
+}
 
 impl Database {
     pub fn move_subtree(&self, remote_id: &str, new_path: &str) -> anyhow::Result<()> {
@@ -260,8 +282,59 @@ impl Database {
         target_local_id: &str,
         new_path: &str,
     ) -> anyhow::Result<FileRecord> {
-        self.replace_file(source_local_id, target_local_id, new_path, false)?
-            .ok_or_else(|| anyhow::anyhow!("replacement target disappeared"))
+        let source = self
+            .get_by_remote_id(source_local_id)?
+            .ok_or_else(|| anyhow::anyhow!("replacement source disappeared"))?;
+        let target = self
+            .get_by_remote_id(target_local_id)?
+            .ok_or_else(|| anyhow::anyhow!("replacement target disappeared"))?;
+        anyhow::ensure!(
+            target.metadata.path == normalize_cloud_path(new_path),
+            "replacement target moved"
+        );
+        self.replace_file_from_snapshot(&source, &target)
+    }
+
+    /// A replacement can retire the source's cloud identity immediately.
+    /// Persist and lock the cache before opening the write transaction.
+    pub fn replace_file_from_snapshot(
+        &self,
+        expected_source: &FileRecord,
+        expected_target: &FileRecord,
+    ) -> anyhow::Result<FileRecord> {
+        let source_local_id = &expected_source.metadata.remote_id;
+        let target_local_id = &expected_target.metadata.remote_id;
+        let new_path = &expected_target.metadata.path;
+        if source_local_id == target_local_id {
+            anyhow::ensure!(
+                !expected_target.metadata.is_dir,
+                "cannot replace a directory as a file"
+            );
+            return Ok(expected_target.clone());
+        }
+        let cache = expected_source
+            .cache_path
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("replacement source has no local content"))?;
+        let guard = File::open(cache)?;
+        guard.try_lock_shared()?;
+        #[cfg(unix)]
+        {
+            guard.sync_all()?;
+            File::open(
+                cache
+                    .parent()
+                    .ok_or_else(|| anyhow::anyhow!("missing cache directory"))?,
+            )?
+            .sync_all()?;
+        }
+        self.replace_file(
+            source_local_id,
+            target_local_id,
+            new_path,
+            Some((expected_source, expected_target, &guard)),
+        )?
+        .ok_or_else(|| anyhow::anyhow!("replacement target disappeared"))
     }
 
     /// Unlink completes PowerPoint's three-operation save. Keep the target's
@@ -286,7 +359,7 @@ impl Database {
         let Some((source, original)) = pair else {
             return Ok(None);
         };
-        let result = self.replace_file(&source, &backup.metadata.remote_id, &original, true)?;
+        let result = self.replace_file(&source, &backup.metadata.remote_id, &original, None)?;
         Ok(result.map(|record| (source, record)))
     }
 
@@ -295,11 +368,12 @@ impl Database {
         source_local_id: &str,
         target_local_id: &str,
         new_path: &str,
-        rotation: bool,
+        replacement: Option<(&FileRecord, &FileRecord, &File)>,
     ) -> anyhow::Result<Option<FileRecord>> {
         let new_path = normalize_cloud_path(new_path);
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let rotation = replacement.is_none();
         if rotation {
             let eligible: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM files b JOIN files s ON s.remote_id=b.office_replacement_id
@@ -339,8 +413,39 @@ impl Database {
             "replacement target moved"
         );
         if source_local_id == target_local_id {
-            // Preserve content, state, upload claims and pending metadata jobs.
             return Ok(Some(target));
+        }
+        if let Some((expected_source, expected_target, guard)) = replacement {
+            anyhow::ensure!(
+                same_replacement_version(expected_source, &source)
+                    && same_replacement_version(expected_target, &target),
+                "replacement changed while preparing its content"
+            );
+            let cache = source
+                .cache_path
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("replacement source lost its cache"))?;
+            let named = cache.symlink_metadata()?;
+            let locked = guard.metadata()?;
+            anyhow::ensure!(
+                named.is_file() && locked.is_file(),
+                "replacement requires a regular file"
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                anyhow::ensure!(
+                    named.dev() == locked.dev() && named.ino() == locked.ino(),
+                    "replacement cache changed while locking"
+                );
+            }
+            // Open writers publish their size on close. All other generations
+            // must already describe exactly the bytes being handed to the target.
+            anyhow::ensure!(
+                source.state == FileState::Writing
+                    || crate::cache_content_size(cache)? == source.metadata.size,
+                "replacement source has incomplete content"
+            );
         }
         // An atomic save replaces the target's bytes, not its cloud identity or
         // destination. Keep its pending rename; only the source job is obsolete.
@@ -567,8 +672,9 @@ impl Database {
         tx.execute(
             r#"
             INSERT INTO pending_deletes(remote_id, path, cache_path, queued_unix, local_id,
-                cloud_remote_id, upload_path, upload_target_id, upload_cache_path)
-            VALUES (?1, ?2, ?3, ?4, ?1, ?5, ?6, ?7, ?8)
+                cloud_remote_id, upload_path, upload_target_id, upload_cache_path, upload_create_sha256)
+            VALUES (?1, ?2, ?3, ?4, ?1, ?5, ?6, ?7, ?8,
+                (SELECT upload_create_sha256 FROM files WHERE remote_id=?1 AND upload_path=?6 AND upload_cache_path=?8))
             ON CONFLICT(remote_id) DO UPDATE SET
                 path = excluded.path,
                 cache_path = excluded.cache_path,
@@ -577,7 +683,8 @@ impl Database {
                 cloud_remote_id = excluded.cloud_remote_id,
                 upload_path = excluded.upload_path,
                 upload_target_id = excluded.upload_target_id,
-                upload_cache_path = excluded.upload_cache_path
+                upload_cache_path = excluded.upload_cache_path,
+                upload_create_sha256 = excluded.upload_create_sha256
             "#,
             params![
                 record.metadata.remote_id,
@@ -763,7 +870,9 @@ impl Database {
             return Ok(false);
         }
         Ok(self.connect()?.execute(
-            "UPDATE files SET upload_path = ?2, upload_target_id = NULL, upload_cache_path = ?3
+            "UPDATE files SET upload_path = ?2, upload_target_id = NULL, upload_cache_path = ?3,
+                upload_create_sha256 = CASE WHEN upload_path=?2 AND upload_cache_path=?3
+                    AND upload_target_id IS NULL THEN upload_create_sha256 END
              WHERE remote_id = ?1 AND state = 'conflict' AND path = ?4
                  AND cache_path IS ?3 AND etag = ?5",
             params![

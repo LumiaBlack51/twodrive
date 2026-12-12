@@ -96,6 +96,8 @@ pub(super) struct PersistedUploadSession {
     pub(super) upload_url: String,
     pub(super) source_size: u64,
     #[serde(default)]
+    pub(super) create_only: bool,
+    #[serde(default)]
     pub(super) content_id: Option<String>,
     pub(super) remote_id: Option<String>,
     pub(super) if_match: Option<String>,
@@ -143,12 +145,32 @@ pub(super) fn uses_upload_session(size: u64) -> bool {
     size > SIMPLE_UPLOAD_MAX
 }
 
-pub(super) fn upload_session_request_body() -> serde_json::Value {
+pub(super) fn upload_session_request_body(create_only: bool) -> serde_json::Value {
     serde_json::json!({
         "item": {
-            "@microsoft.graph.conflictBehavior": "replace"
+            "@microsoft.graph.conflictBehavior": if create_only {"fail"} else {"replace"}
         }
     })
+}
+
+pub(super) fn versioned_request(
+    request: RequestBuilder,
+    create_only: bool,
+    if_match: Option<&str>,
+    session: bool,
+) -> RequestBuilder {
+    if create_only {
+        let request = request.header(reqwest::header::IF_NONE_MATCH, "*");
+        if session {
+            request
+        } else {
+            request.query(&[("@microsoft.graph.conflictBehavior", "fail")])
+        }
+    } else if let Some(etag) = if_match.filter(|etag| !etag.trim().is_empty()) {
+        request.header(IF_MATCH, etag)
+    } else {
+        request
+    }
 }
 
 pub(super) fn upload_session_create_url(
@@ -293,9 +315,12 @@ pub(super) fn upload_session_file(
                     sleep(delay);
                 }
                 Ok(response) => {
-                    let status = response.status();
-                    let body = response.text().unwrap_or_default();
-                    anyhow::bail!("Graph upload fragment failed with HTTP {status}: {body}");
+                    return Err(crate::diagnostics::RequestFailure::response(
+                        response,
+                        crate::diagnostics::RequestOperation::Graph,
+                        Duration::ZERO,
+                    )
+                    .into());
                 }
                 Err(err) => {
                     last_error = Some(err.into());

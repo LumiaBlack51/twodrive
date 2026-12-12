@@ -1,0 +1,136 @@
+//! Reconcile an uncertain first upload without turning a name lookup into a PUT.
+use sha2::{Digest, Sha256};
+use std::io::{Read, Seek};
+use std::path::Path;
+use twodrive_backend::CloudBackend;
+use twodrive_core::{Database, MetadataEntry};
+
+#[derive(Debug)]
+pub(crate) struct NameCollision;
+impl std::fmt::Display for NameCollision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("another cloud item already occupies the create destination")
+    }
+}
+impl std::error::Error for NameCollision {}
+
+/// Matching bytes can settle a live local edit. Only a response to a write
+/// can identify a remote object for destructive cleanup.
+pub(crate) enum UploadReceipt {
+    Provider(MetadataEntry),
+    Reconciled(MetadataEntry),
+}
+
+impl UploadReceipt {
+    pub fn into_parts(self) -> (MetadataEntry, bool) {
+        match self {
+            Self::Provider(entry) => (entry, true),
+            Self::Reconciled(entry) => (entry, false),
+        }
+    }
+}
+
+pub(crate) struct CreateClaim<'a> {
+    pub db: &'a Database,
+    pub local_id: &'a str,
+    pub path: &'a str,
+    pub cache: &'a Path,
+    pub deleting: bool,
+}
+
+impl CreateClaim<'_> {
+    pub fn upload<B: CloudBackend, R: Read + Seek>(
+        &self,
+        backend: &B,
+        source: &mut R,
+        occupied: Option<MetadataEntry>,
+        send: impl FnOnce(&mut R) -> anyhow::Result<MetadataEntry>,
+    ) -> anyhow::Result<UploadReceipt> {
+        anyhow::ensure!(
+            !self.deleting || occupied.is_none(),
+            "unconfirmed create at deletion target; retaining pending deletion"
+        );
+        let mut hash = Sha256::new();
+        source.rewind()?;
+        let size = std::io::copy(source, &mut hash)?;
+        source.rewind()?;
+        let digest = format!("{:x}", hash.finalize());
+        let remote = if let Some(remote) = occupied {
+            remote
+        } else {
+            self.db.record_create_intent(
+                self.local_id,
+                self.path,
+                self.cache,
+                &digest,
+                self.deleting,
+            )?;
+            let result = send(source);
+            if result
+                .as_ref()
+                .is_err_and(|err| backend.is_conflict_error(err))
+            {
+                // This request was rejected. Even matching bytes at that
+                // name do not constitute a receipt for the rejected create.
+                self.db
+                    .reject_create_intent(self.local_id, self.path, self.cache, &digest)?;
+            }
+            return result.map(UploadReceipt::Provider);
+        };
+        if remote.is_dir
+            || remote.size != size
+            || remote.etag.trim().is_empty()
+            || remote.path != self.path
+            || !self.db.has_create_intent(
+                self.local_id,
+                self.path,
+                self.cache,
+                &digest,
+                self.deleting,
+            )?
+        {
+            return Err(NameCollision.into());
+        }
+        // Never infer ownership from a name, length, or timestamp. Recheck
+        // the version after streaming the remote bytes and before binding.
+        let mut cloud_hash = Sha256::new();
+        let downloaded =
+            backend.download_to(&remote.remote_id, &mut cloud_hash, &mut |_| Ok(()))?;
+        if downloaded != size || format!("{:x}", cloud_hash.finalize()) != digest {
+            return Err(NameCollision.into());
+        }
+        anyhow::ensure!(
+            backend
+                .get_metadata_by_path(self.path)?
+                .is_some_and(|entry| !entry.is_dir
+                    && entry.remote_id == remote.remote_id
+                    && entry.etag == remote.etag
+                    && entry.size == size)
+                && self.db.has_create_intent(
+                    self.local_id,
+                    self.path,
+                    self.cache,
+                    &digest,
+                    self.deleting
+                )?,
+            "uncertain upload changed during reconciliation"
+        );
+        Ok(UploadReceipt::Reconciled(remote))
+    }
+
+    pub fn upload_cache<B: CloudBackend>(
+        &self,
+        backend: &B,
+        progress: &mut dyn FnMut(u64, u64) -> anyhow::Result<()>,
+    ) -> anyhow::Result<UploadReceipt> {
+        let occupied = backend.get_metadata_by_path(self.path)?;
+        let gate = crate::snapshot::CacheGate::acquire(self.cache)?;
+        let mut snapshot = gate
+            .capture_named(self.cache, self.path)?
+            .ok_or_else(|| std::io::Error::other("another transfer owns this snapshot"))?;
+        drop(gate);
+        self.upload(backend, &mut snapshot, occupied, |snapshot| {
+            backend.upload_snapshot_with_version(self.path, snapshot, None, None, progress)
+        })
+    }
+}
