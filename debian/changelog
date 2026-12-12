@@ -1,3 +1,10 @@
+twodrive (0.2.33-1) unstable; urgency=high
+
+  * Bound range downloads and delta paging when Graph stops progressing.
+  * Reduce repeated delete searches and redundant pin policy writes.
+
+ -- Bai Lujia <198035981+LumiaBlack51@users.noreply.github.com>  Sun, 13 Dec 2026 00:36:49 +0800
+
 twodrive (0.2.32-1) unstable; urgency=high
 
   * Keep complete source data before an atomic rename over another file.

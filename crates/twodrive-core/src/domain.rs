@@ -138,7 +138,7 @@ pub struct FileRecord {
     pub pin_inheritance_blocked: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingDelete {
     /// Queue identity. New entries use the stable local ID, legacy entries the cloud ID.
     pub remote_id: String,

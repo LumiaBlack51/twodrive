@@ -5,6 +5,20 @@ use std::collections::HashMap;
 
 use crate::paths::parent_cloud_path;
 
+// Keep the repair pass for legacy or interrupted policy changes. Only rows
+// whose effective state differs need an UPDATE (and any associated triggers).
+struct PinRow {
+    id: String,
+    path: String,
+    explicit: bool,
+    blocked: bool,
+    origin: Option<String>,
+    pending_release: bool,
+    state: String,
+    directory: bool,
+    cached: bool,
+}
+
 impl Database {
     pub fn mark_pinned(&self, remote_id: &str) -> anyhow::Result<()> {
         self.set_explicit_pin(remote_id, true)
@@ -61,43 +75,46 @@ impl Database {
         let mut stmt = tx
             .prepare(
                 "SELECT remote_id, path, pin_explicit, pin_inheritance_blocked,
-             is_dir = 0 AND cache_path IS NULL AND state IN ('hydrating', 'pinned')
-             FROM files ORDER BY length(path), path",
+                pin_origin_remote_id, release_pending, state, is_dir, cache_path IS NOT NULL
+         FROM files",
             )
             .context("pin inheritance: preparing records")?;
         let records = stmt
             .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)? != 0,
-                    row.get::<_, i64>(3)? != 0,
-                    row.get::<_, bool>(4)?,
-                ))
+                Ok(PinRow {
+                    id: row.get(0)?,
+                    path: row.get(1)?,
+                    explicit: row.get(2)?,
+                    blocked: row.get(3)?,
+                    origin: row.get(4)?,
+                    pending_release: row.get(5)?,
+                    state: row.get(6)?,
+                    directory: row.get(7)?,
+                    cached: row.get(8)?,
+                })
             })?
             .collect::<Result<Vec<_>, _>>()
             .context("pin inheritance: reading records")?;
         drop(stmt);
 
-        // A cancelled directory is an inheritance boundary. A nearer explicit
-        // pin still wins, so independently pinned descendants remain pinned.
+        // Consult the whole policy set, independent of traversal order. A nearer
+        // explicit pin wins even below a cancelled ancestor.
         let policies = records
             .iter()
-            .filter(|(_, _, explicit, blocked, _)| *explicit || *blocked)
-            .map(|(remote_id, path, explicit, _, _)| {
-                (path.clone(), explicit.then(|| remote_id.clone()))
-            })
+            .filter(|r| r.explicit || r.blocked)
+            .map(|r| (r.path.as_str(), r.explicit.then_some(r.id.as_str())))
             .collect::<HashMap<_, _>>();
-
-        for (remote_id, path, explicit, inheritance_blocked, pending_download) in records {
-            let origin = if explicit || inheritance_blocked {
-                None
-            } else {
-                let mut ancestor = parent_cloud_path(&path);
-                let mut origin = None;
+        let mut update = tx.prepare(
+            "UPDATE files SET pin_origin_remote_id=?1, release_pending=?2, state=?3
+         WHERE remote_id=?4",
+        )?;
+        for r in &records {
+            let mut origin = None;
+            if !r.explicit && !r.blocked && !policies.is_empty() {
+                let mut ancestor = parent_cloud_path(&r.path);
                 loop {
-                    if let Some(policy) = policies.get(&ancestor) {
-                        origin = policy.clone();
+                    if let Some(policy) = policies.get(ancestor.as_str()) {
+                        origin = *policy;
                         break;
                     }
                     if ancestor == "/" {
@@ -105,29 +122,30 @@ impl Database {
                     }
                     ancestor = parent_cloud_path(&ancestor);
                 }
-                origin
+            }
+            let effective = r.explicit || origin.is_some();
+            let release = r.pending_release && !effective;
+            let state = match r.state.as_str() {
+                protected @ ("local_only" | "writing" | "dirty" | "uploading" | "conflict"
+                | "error") => protected,
+
+                _ if effective && (r.directory || r.cached) => "pinned",
+                _ if effective => "hydrating",
+                "hydrating" | "pinned"
+                    if !r.directory && !r.cached && self.hydration_in_progress(&r.id)? =>
+                {
+                    "hydrating"
+                }
+                _ if r.cached => "cached",
+                _ => "online_only",
             };
-            let effective = explicit || origin.is_some();
-            let downloading =
-                !effective && pending_download && self.hydration_in_progress(&remote_id)?;
-            tx.execute(
-                r#"
-                UPDATE files
-                SET pin_origin_remote_id = ?1,
-                    release_pending = CASE WHEN ?2 = 1 THEN 0 ELSE release_pending END,
-                    state = CASE
-                        WHEN state IN ('local_only', 'writing', 'dirty', 'uploading', 'conflict', 'error') THEN state
-                        WHEN ?2 = 1 AND is_dir = 1 THEN 'pinned'
-                        WHEN ?2 = 1 AND cache_path IS NOT NULL THEN 'pinned'
-                        WHEN ?2 = 1 OR ?4 THEN 'hydrating'
-                        WHEN cache_path IS NOT NULL THEN 'cached'
-                        ELSE 'online_only'
-                    END
-                WHERE remote_id = ?3
-                "#,
-                params![origin, effective as i64, remote_id, downloading],
-            ).context("pin inheritance: updating record")?;
+            if origin != r.origin.as_deref() || release != r.pending_release || state != r.state {
+                update
+                    .execute(params![origin, release, state, r.id])
+                    .context("pin inheritance: updating record")?;
+            }
         }
+        drop(update);
         tx.commit()
             .context("pin inheritance: committing write transaction")?;
         Ok(())
