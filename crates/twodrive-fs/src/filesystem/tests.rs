@@ -2596,19 +2596,38 @@ fn uploading_state_is_replayed_after_a_simulated_restart() {
     let test = TestFs::new("uploading-recovery");
     let cache_path = test.root.join("uploading.cache");
     fs::write(&cache_path, b"uploading before restart").unwrap();
-    let metadata = MetadataEntry::new_file("uploading-id", "/uploading.txt", 0, 1, "etag");
+    let metadata = test
+        .fs
+        .backend
+        .upload("/uploading.txt", Vec::new())
+        .unwrap();
     test.fs.db.upsert_metadata(&metadata).unwrap();
-    test.fs.db.mark_cached("uploading-id", &cache_path).unwrap();
     test.fs
         .db
-        .mark_state("uploading-id", FileState::Uploading)
+        .mark_cached(&metadata.remote_id, &cache_path)
         .unwrap();
+    test.fs
+        .db
+        .mark_dirty_with_size(&metadata.remote_id, 24)
+        .unwrap();
+    let old = test
+        .fs
+        .db
+        .get_by_remote_id(&metadata.remote_id)
+        .unwrap()
+        .unwrap();
+    assert!(test.fs.db.begin_upload(&old).unwrap());
 
     assert_eq!(
         recover_dirty_uploads(&test.fs.db, test.fs.backend.as_ref()).unwrap(),
         1
     );
     let recovered = test.fs.db.get_by_path("/uploading.txt").unwrap().unwrap();
+    assert_eq!(
+        recovered.cloud_remote_id.as_deref(),
+        Some(metadata.remote_id.as_str())
+    );
+    assert_ne!(recovered.metadata.etag, metadata.etag);
     assert_eq!(recovered.state, FileState::Cached);
     assert_eq!(
         test.fs
