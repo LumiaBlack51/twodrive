@@ -396,21 +396,39 @@ class StorageClient extends ChangeNotifier {
         ],
       ]);
       _process = p;
-      p.stdout.transform(utf8.decoder).transform(const LineSplitter()).listen((
-        line,
-      ) {
-        try {
-          accept(jsonDecode(line) as Json);
-        } catch (_) {
-          fail(tr('引擎返回无效数据'));
+      void disconnected(String message) {
+        if (_disposed || !identical(_process, p) || !available) return;
+        if (quitting && _pending.isEmpty) {
+          // The final reply was consumed. A closed pipe cannot revoke it.
+          available = false;
+          return;
         }
-      }, onError: (_) => fail(tr('引擎通信中断')));
+        fail(message);
+      }
+
+      p.stdout
+          .transform(utf8.decoder)
+          .transform(const LineSplitter())
+          .listen(
+            (line) {
+              if (_disposed || !identical(_process, p)) return;
+              try {
+                accept(jsonDecode(line) as Json);
+              } catch (_) {
+                fail(tr('引擎返回无效数据'));
+              }
+            },
+            onError: (_) => disconnected(tr('引擎通信中断')),
+            // exitCode can resolve before the final stdout frames are delivered.
+            // EOF is definitive even while a quit request is still pending.
+            onDone: () => disconnected(tr('引擎通信中断')),
+          );
       // Keep stderr drained without exposing private configuration in the UI.
       p.stderr.drain<void>();
       unawaited(
         p.exitCode.then((code) {
           if (!quitting) {
-            fail(tr('本地引擎已退出（{arg0}）。请重新启动客户端。', [code]));
+            disconnected(tr('本地引擎已退出（{arg0}）。请重新启动客户端。', [code]));
           }
         }),
       );
@@ -500,7 +518,9 @@ class StorageClient extends ChangeNotifier {
       return;
     }
     if (message.containsKey('event')) return;
-    final reply = _pending.remove(id);
+    // A malformed final frame must still be visible to fail() until its
+    // payload has been decoded and the request has actually completed.
+    final reply = _pending[id];
     if (reply == null) {
       return;
     }
@@ -514,6 +534,7 @@ class StorageClient extends ChangeNotifier {
             : StateError(text),
       );
     }
+    _pending.remove(id);
   }
 
   @visibleForTesting
