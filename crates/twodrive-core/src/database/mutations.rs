@@ -757,35 +757,25 @@ impl Database {
 
     pub fn pending_deletes(&self) -> anyhow::Result<Vec<PendingDelete>> {
         let conn = self.connect()?;
-        let mut stmt = conn.prepare(
-            "SELECT remote_id, path, cache_path, queued_unix, local_id,
-                COALESCE(cloud_remote_id, CASE WHEN local_id IS NULL AND remote_id NOT LIKE 'local-upload-%' THEN remote_id END),
-                upload_path, upload_target_id, upload_cache_path, uploaded_path, attempt_count, next_retry_unix, last_status, failure_kind FROM pending_deletes ORDER BY queued_unix, path",
-        )?;
+        let mut stmt = conn.prepare(&format!(
+            "{PENDING_DELETE_SELECT} ORDER BY queued_unix, path"
+        ))?;
         let rows = stmt
-            .query_map([], |row| {
-                Ok(PendingDelete {
-                    remote_id: row.get(0)?,
-                    path: row.get(1)?,
-                    cache_path: row.get::<_, Option<String>>(2)?.map(PathBuf::from),
-                    queued_unix: row.get(3)?,
-                    local_id: row.get(4)?,
-                    cloud_remote_id: row.get(5)?,
-                    upload_path: row.get(6)?,
-                    upload_target_id: row.get(7)?,
-                    upload_cache_path: row.get::<_, Option<String>>(8)?.map(PathBuf::from),
-                    uploaded_path: row.get(9)?,
-                    attempt_count: row.get(10)?,
-                    next_retry_unix: row.get(11)?,
-                    last_status: row.get(12)?,
-                    failure_kind: row
-                        .get::<_, Option<String>>(13)?
-                        .as_deref()
-                        .map(crate::DeleteFailureKind::parse),
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
+            .query_map([], decode_pending_delete)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    /// Queue IDs are local IDs on current entries, cloud IDs on legacy entries.
+    pub fn pending_delete_by_id(&self, id: &str) -> anyhow::Result<Option<PendingDelete>> {
+        Ok(self
+            .connect()?
+            .query_row(
+                &format!("{PENDING_DELETE_SELECT} WHERE remote_id=?1"),
+                [id],
+                decode_pending_delete,
+            )
+            .optional()?)
     }
 
     pub fn remove_pending_delete(&self, remote_id: &str) -> anyhow::Result<()> {
@@ -815,9 +805,15 @@ impl Database {
         local_id: &str,
     ) -> anyhow::Result<Option<PendingDelete>> {
         Ok(self
-            .pending_deletes()?
-            .into_iter()
-            .find(|delete| delete.local_id.as_deref() == Some(local_id)))
+            .connect()?
+            .query_row(
+                &format!(
+                    "{PENDING_DELETE_SELECT} WHERE local_id=?1 ORDER BY queued_unix, path LIMIT 1"
+                ),
+                [local_id],
+                decode_pending_delete,
+            )
+            .optional()?)
     }
 
     /// A late acknowledgement belongs to the deleted generation, never to a new
@@ -884,4 +880,32 @@ impl Database {
             ],
         )? == 1)
     }
+}
+
+const PENDING_DELETE_SELECT: &str =
+    "SELECT remote_id, path, cache_path, queued_unix, local_id,
+    COALESCE(cloud_remote_id, CASE WHEN local_id IS NULL AND remote_id NOT LIKE 'local-upload-%' THEN remote_id END),
+    upload_path, upload_target_id, upload_cache_path, uploaded_path,
+    attempt_count, next_retry_unix, last_status, failure_kind FROM pending_deletes";
+
+fn decode_pending_delete(row: &rusqlite::Row<'_>) -> rusqlite::Result<PendingDelete> {
+    Ok(PendingDelete {
+        remote_id: row.get(0)?,
+        path: row.get(1)?,
+        cache_path: row.get::<_, Option<String>>(2)?.map(PathBuf::from),
+        queued_unix: row.get(3)?,
+        local_id: row.get(4)?,
+        cloud_remote_id: row.get(5)?,
+        upload_path: row.get(6)?,
+        upload_target_id: row.get(7)?,
+        upload_cache_path: row.get::<_, Option<String>>(8)?.map(PathBuf::from),
+        uploaded_path: row.get(9)?,
+        attempt_count: row.get(10)?,
+        next_retry_unix: row.get(11)?,
+        last_status: row.get(12)?,
+        failure_kind: row
+            .get::<_, Option<String>>(13)?
+            .as_deref()
+            .map(crate::DeleteFailureKind::parse),
+    })
 }
