@@ -95,13 +95,18 @@ void main() {
       // The fake transport owns a real child so start exercises the same
       // lifecycle as the desktop, including the old repeating timer.
       final engine = File('${temp.path}/engine');
-      await engine.writeAsString('#!/bin/sh\nexec cat >/dev/null\n');
+      // Keep stdout open until stdin closes. Redirecting it to /dev/null
+      // signals a lost engine connection even while the child is alive.
+      await engine.writeAsString(
+        '#!/bin/sh\nwhile IFS= read -r line; do :; done\n',
+      );
       expect((await Process.run('chmod', ['700', engine.path])).exitCode, 0);
       await c.start(engine.path, temp.path, '', '');
       expect(c.calls, ['subscribe', 'profiles', 'status']);
       c.calls.clear();
       await Future<void>.delayed(const Duration(milliseconds: 3300));
       expect(c.calls, isEmpty);
+      expect(c.available, isTrue);
 
       c.setView(visible: true, quota: true);
       await c.refreshView();
