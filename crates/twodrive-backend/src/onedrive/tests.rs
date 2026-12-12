@@ -217,7 +217,7 @@ fn existing_upload_session_uses_remote_item_id() {
 #[test]
 fn upload_session_body_uses_graph_compatible_minimal_properties() {
     assert_eq!(
-        upload_session_request_body(),
+        upload_session_request_body(false),
         serde_json::json!({
             "item": {
                 "@microsoft.graph.conflictBehavior": "replace"
@@ -444,6 +444,7 @@ fn upload_session_store_round_trips_with_private_permissions() {
         PersistedUploadSession {
             upload_url: "https://upload.example/session".to_string(),
             source_size: 42,
+            create_only: false,
             content_id: Some("test-content".into()),
             remote_id: Some("remote-id".to_string()),
             if_match: Some("etag".to_string()),
@@ -485,6 +486,27 @@ fn upload_session_store_round_trips_with_private_permissions() {
             .is_some()
     };
     assert!(matching(&graph, "test-content"));
+    let mut unbound = loaded.sessions["/large.bin"].clone();
+    unbound.remote_id = None;
+    unbound.if_match = None;
+    let can_resume = || {
+        graph
+            .matching_upload_session("/new.bin", 42, "test-content", None, None)
+            .unwrap()
+            .is_some()
+    };
+    graph
+        .save_upload_session("/new.bin".into(), unbound.clone())
+        .unwrap();
+    assert!(
+        !can_resume(),
+        "old replace sessions must never resume as create-only"
+    );
+    unbound.create_only = true;
+    graph
+        .save_upload_session("/new.bin".into(), unbound)
+        .unwrap();
+    assert!(can_resume());
     assert!(!matching(&graph, "different-equal-length-content"));
     drop(graph);
     let mut legacy: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -579,4 +601,81 @@ fn changed_tail_after_first_put_never_reaches_session_commit() {
     );
     let new = super::upload::UploadContents::inspect(&mut reader).unwrap();
     assert_ne!(old.id, new.id);
+}
+
+#[test]
+fn graph_first_creation_is_exclusive_for_both_transports() {
+    let client = Client::new();
+    for session in [false, true] {
+        let request = |create| {
+            let url = "http://127.0.0.1:1/upload";
+            let builder = if session {
+                client.post(url).json(&upload_session_request_body(create))
+            } else {
+                upload_request(&client, url, "synthetic", None, b"edit")
+            };
+            versioned_request(
+                builder,
+                create,
+                (!create).then_some("known-version"),
+                session,
+            )
+            .build()
+            .unwrap()
+        };
+        let new = request(true);
+        assert_eq!(new.headers()["If-None-Match"], "*");
+        assert!(!new.headers().contains_key("If-Match"));
+        let known = request(false);
+        assert_eq!(known.headers()["If-Match"], "known-version");
+        assert!(!known.headers().contains_key("If-None-Match"));
+        assert!(known.url().query().is_none());
+        if session {
+            let body: serde_json::Value =
+                serde_json::from_slice(new.body().unwrap().as_bytes().unwrap()).unwrap();
+            assert_eq!(body["item"]["@microsoft.graph.conflictBehavior"], "fail");
+        } else {
+            assert!(
+                new.url()
+                    .query_pairs()
+                    .any(|(k, v)| k == "@microsoft.graph.conflictBehavior" && v == "fail")
+            );
+        }
+    }
+}
+
+#[test]
+fn last_fragment_name_collision_is_a_typed_conflict() {
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/upload", server.server_addr());
+    let worker = thread::spawn(move || {
+        let request = server
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        request
+            .respond(
+                Response::from_string(r#"{"error":{"code":"nameAlreadyExists"}}"#)
+                    .with_status_code(409),
+            )
+            .unwrap();
+    });
+    let mut source = std::io::Cursor::new(b"first-create");
+    let content = UploadContents::inspect(&mut source).unwrap();
+    let err = upload_session_file(
+        &Client::new(),
+        &url,
+        "/file",
+        &mut source,
+        &content,
+        0,
+        &mut |_, _| Ok(()),
+    )
+    .unwrap_err();
+    worker.join().unwrap();
+    assert!(is_conflict_error(&err));
+    assert!(!is_conflict_error(
+        &crate::diagnostics::RequestFailure::new(409, crate::diagnostics::RequestOperation::Graph)
+            .into()
+    ));
 }

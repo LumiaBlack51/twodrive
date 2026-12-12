@@ -1948,6 +1948,7 @@ dependencies = [
  "memchr",
  "rusqlite",
  "serde_json",
+ "sha2",
  "twodrive-backend",
  "twodrive-core",
 ]

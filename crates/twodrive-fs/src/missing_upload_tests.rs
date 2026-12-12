@@ -24,6 +24,7 @@ struct Backend {
     copies: AtomicUsize,
     operation: RequestOperation,
     reject_bound: bool,
+    inject_create_race: Option<&'static [u8]>,
     fail_metadata: bool,
     fail_copy: bool,
     rename_requests: Mutex<Vec<String>>,
@@ -39,6 +40,7 @@ impl Backend {
             copies: AtomicUsize::new(0),
             operation: RequestOperation::Graph,
             reject_bound: true,
+            inject_create_race: None,
             fail_metadata: false,
             fail_copy: false,
             rename_requests: Mutex::new(vec![]),
@@ -120,6 +122,12 @@ impl CloudBackend for Backend {
                 callback();
             }
             return Err(RequestFailure::new(404, self.operation).into());
+        }
+        if let Some(winner) = self.inject_create_race
+            && id.is_none()
+            && path == ORIGINAL
+        {
+            self.inner.upload(path, winner.to_vec())?;
         }
         self.copies.fetch_add(1, Ordering::SeqCst);
         if self.fail_copy {
@@ -884,4 +892,173 @@ fn mounted_save_after_remote_deletion_preserves_edits_and_open_readers() {
     );
     drop(old_reader);
     session.join();
+}
+
+#[test]
+fn unbound_name_collision_preserves_both_files_across_restart() {
+    let test = Test::unbound("independent-create");
+    let remote = test
+        .backend
+        .upload(ORIGINAL, b"other device".to_vec())
+        .unwrap();
+    assert_eq!(recover_dirty_uploads(&test.db, &test.backend).unwrap(), 1);
+    assert_eq!(
+        test.backend.download(&remote.remote_id).unwrap(),
+        b"other device"
+    );
+    test.check_copy();
+    let reopened = Database::new(test.db.path());
+    reopened.init().unwrap();
+    sync_delta_metadata(&reopened, &test.backend).unwrap();
+    assert_eq!(
+        reopened
+            .get_by_path(ORIGINAL)
+            .unwrap()
+            .unwrap()
+            .cloud_remote_id
+            .as_deref(),
+        Some(remote.remote_id.as_str())
+    );
+    assert_eq!(recover_dirty_uploads(&reopened, &test.backend).unwrap(), 0);
+    assert_eq!(test.backend.copies.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn same_bytes_without_a_create_intent_do_not_confer_ownership() {
+    let test = Test::unbound("identical-independent");
+    let remote = test.backend.upload(ORIGINAL, EDIT.to_vec()).unwrap();
+    assert_eq!(recover_dirty_uploads(&test.db, &test.backend).unwrap(), 1);
+    test.check_copy();
+    assert_ne!(
+        test.conflict().cloud_remote_id.as_deref(),
+        Some(remote.remote_id.as_str())
+    );
+    assert_eq!(
+        test.backend
+            .get_metadata_by_path(ORIGINAL)
+            .unwrap()
+            .unwrap()
+            .etag,
+        remote.etag
+    );
+}
+
+#[test]
+fn interrupted_create_reconciles_only_matching_bytes_without_another_put() {
+    for changed in [false, true] {
+        let test = Test::unbound("lost-ack");
+        let local = test.db.get_by_remote_id(LOCAL).unwrap().unwrap();
+        // MockBackend invokes progress after committing the new object.
+        assert!(
+            !crate::recover_dirty_record(
+                &test.db,
+                &test.backend,
+                local,
+                &mut |_, _| anyhow::bail!("lost reply")
+            )
+            .unwrap()
+        );
+        let first = test
+            .backend
+            .get_metadata_by_path(ORIGINAL)
+            .unwrap()
+            .unwrap();
+        assert_eq!(test.backend.download(&first.remote_id).unwrap(), EDIT);
+        let reopened = Database::new(test.db.path());
+        reopened.init().unwrap();
+        if changed {
+            test.backend.upload(ORIGINAL, vec![7; EDIT.len()]).unwrap();
+        }
+        assert_eq!(recover_dirty_uploads(&reopened, &test.backend).unwrap(), 1);
+        if changed {
+            test.check_copy();
+            assert_eq!(
+                test.backend.download(&first.remote_id).unwrap(),
+                vec![7; EDIT.len()]
+            );
+        } else {
+            assert_eq!(test.backend.copies.load(Ordering::SeqCst), 1);
+            let current = reopened.get_by_path(ORIGINAL).unwrap().unwrap();
+            assert_eq!(current.metadata.remote_id, LOCAL);
+            assert_eq!(current.state, FileState::Cached);
+            assert_eq!(
+                current.cloud_remote_id.as_deref(),
+                Some(first.remote_id.as_str())
+            );
+            assert_eq!(current.metadata.etag, first.etag);
+        }
+        assert_eq!(recover_dirty_uploads(&reopened, &test.backend).unwrap(), 0);
+    }
+}
+
+#[test]
+fn occupied_conflict_name_preserves_the_other_copy_and_local_edit() {
+    let test = Test::unbound("copy-occupied");
+    let local = test.db.get_by_remote_id(LOCAL).unwrap().unwrap();
+    let copy = crate::conflicts::conflict_copy_path(&local, &test.cache);
+    let winner = test.backend.upload(ORIGINAL, b"original".to_vec()).unwrap();
+    let other = test.backend.upload(&copy, b"unrelated".to_vec()).unwrap();
+    assert_eq!(recover_dirty_uploads(&test.db, &test.backend).unwrap(), 0);
+    assert_eq!(
+        test.backend.download(&winner.remote_id).unwrap(),
+        b"original"
+    );
+    assert_eq!(
+        test.backend.download(&other.remote_id).unwrap(),
+        b"unrelated"
+    );
+    let pending = test.db.get_by_remote_id(LOCAL).unwrap().unwrap();
+    assert_eq!(pending.state, FileState::Conflict);
+    assert_eq!(std::fs::read(pending.cache_path.unwrap()).unwrap(), EDIT);
+    assert_eq!(test.backend.copies.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn lost_conflict_copy_ack_is_reconciled_on_restart() {
+    let test = Test::unbound("copy-lost-ack");
+    let local = test.db.get_by_remote_id(LOCAL).unwrap().unwrap();
+    test.backend.upload(ORIGINAL, b"cloud".to_vec()).unwrap();
+    assert!(
+        !crate::recover_dirty_record(&test.db, &test.backend, local, &mut |_, _| anyhow::bail!(
+            "lost reply"
+        ))
+        .unwrap()
+    );
+    let reopened = Database::new(test.db.path());
+    reopened.init().unwrap();
+    assert_eq!(recover_dirty_uploads(&reopened, &test.backend).unwrap(), 1);
+    assert_eq!(test.backend.copies.load(Ordering::SeqCst), 1);
+    test.check_copy();
+}
+
+#[test]
+fn name_appearing_after_preflight_is_not_replaced() {
+    for bytes in [b"another device won".as_slice(), EDIT] {
+        let mut test = Test::unbound("create-race");
+        test.backend.inject_create_race = Some(bytes);
+        assert_eq!(recover_dirty_uploads(&test.db, &test.backend).unwrap(), 1);
+        let winner = test
+            .backend
+            .get_metadata_by_path(ORIGINAL)
+            .unwrap()
+            .unwrap();
+        assert_eq!(test.backend.download(&winner.remote_id).unwrap(), bytes);
+        test.check_copy();
+    }
+}
+
+#[test]
+fn deleting_an_unconfirmed_create_does_not_remove_an_independent_remote() {
+    let test = Test::unbound("unconfirmed-tombstone");
+    let local = test.db.get_by_remote_id(LOCAL).unwrap().unwrap();
+    assert!(test.db.begin_upload(&local).unwrap());
+    test.db.queue_pending_delete(&local).unwrap();
+    let winner = test.backend.upload(ORIGINAL, EDIT.to_vec()).unwrap();
+    assert_eq!(
+        crate::recover_pending_deletes(&test.db, &test.backend).unwrap(),
+        0
+    );
+    assert_eq!(test.backend.download(&winner.remote_id).unwrap(), EDIT);
+    assert_eq!(test.db.pending_deletes().unwrap().len(), 1);
+    assert_eq!(std::fs::read(&test.cache).unwrap(), EDIT);
 }

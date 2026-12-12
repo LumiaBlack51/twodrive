@@ -8,19 +8,6 @@ use std::path::{Path, PathBuf};
 const BLOCK: u64 = 1024 * 1024;
 const DIRECTORY: &str = ".twodrive-upload-snapshots";
 
-pub(crate) fn upload_cached<B: twodrive_backend::CloudBackend>(
-    backend: &B,
-    path: &str,
-    cache: &Path,
-    progress: &mut dyn FnMut(u64, u64) -> anyhow::Result<()>,
-) -> anyhow::Result<twodrive_core::MetadataEntry> {
-    let gate = CacheGate::acquire(cache)?;
-    let mut snapshot = gate
-        .capture_named(cache, path)?
-        .ok_or_else(|| io::Error::other("another transfer owns this snapshot"))?;
-    drop(gate);
-    backend.upload_snapshot_with_version(path, &mut snapshot, None, None, progress)
-}
 pub(crate) struct CacheGate {
     root: PathBuf,
     _lock: File,
