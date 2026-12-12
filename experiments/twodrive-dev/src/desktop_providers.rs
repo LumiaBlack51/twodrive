@@ -62,11 +62,11 @@ pub fn mount_supported(p: &Profile) -> bool {
         .unwrap_or(false)
 }
 #[cfg(not(windows))]
-pub fn uses_readonly_bridge(p: &Profile) -> bool {
+pub fn uses_indexed_fuse(p: &Profile) -> bool {
     descriptor(&p.kind)
         .map(|d| {
             d["capabilities"]["mount"] == true
-                && (d["mount_backend"] == "readonly_bridge" || !editable(p))
+                && (d["linux_mount_backend"] == "indexed_fuse" || !editable(p))
         })
         .unwrap_or(false)
 }
@@ -385,6 +385,29 @@ pub fn sign_out(p: &Profile) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_mount_routes_preserve_permissions_and_do_not_require_delta_for_manual_providers() {
+        for (kind, writable, supported, indexed) in [
+            ("baidu", true, true, true),
+            ("icloud", true, true, true),
+            ("peer", false, true, true),
+            ("peer", true, true, false),
+            ("google", true, true, false),
+            ("dav", true, true, false),
+            ("onedrive", true, true, false),
+            ("smb", false, false, false),
+        ] {
+            let p: Profile =
+                serde_json::from_value(json!({"kind":kind,"writable":writable})).unwrap();
+            assert_eq!(mount_supported(&p), supported, "{kind}");
+            assert_eq!(uses_indexed_fuse(&p), indexed, "{kind}");
+            assert_eq!(editable(&p), writable, "{kind}");
+            if indexed {
+                assert_ne!(public_profile(&p)["capabilities"]["backup"], true);
+            }
+        }
+    }
     #[test]
     fn legacy_cloud_profiles_edit_without_rewriting_identity_or_credentials() {
         for kind in ["dav", "onedrive", "icloud", "baidu", "google"] {

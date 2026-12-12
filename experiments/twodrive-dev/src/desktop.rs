@@ -278,7 +278,7 @@ impl App {
             #[cfg(windows)]
             return native_mount::cache_status(self, p);
             #[cfg(all(target_os = "linux", feature = "mount"))]
-            if providers::uses_readonly_bridge(p) {
+            if providers::uses_indexed_fuse(p) {
                 return native_mount::cache_status(self, p);
             }
             #[cfg(not(windows))]
@@ -346,6 +346,7 @@ impl App {
             let native = native_mount::cache_status(self, p)?;
             result["pending"] = json!(pending as u64 + native["pending"].as_u64().unwrap_or(0));
             for key in [
+                "vfs_pending",
                 "write_error",
                 "status_error",
                 "recovery_files",
@@ -379,7 +380,7 @@ impl App {
         {
             let p = self.connected.as_ref().context("missing mount profile")?;
             #[cfg(all(target_os = "linux", feature = "mount"))]
-            if providers::uses_readonly_bridge(p) {
+            if providers::uses_indexed_fuse(p) {
                 if check_pending && providers::editable(p) {
                     ensure!(
                         native_mount::cache_status(self, p)?["pending"] == 0,
@@ -431,7 +432,7 @@ impl App {
             let p = self.connected.as_ref().context("请先连接")?;
             ensure!(self.capabilities()["mount"] == true, "此连接不支持安全挂载");
             #[cfg(all(target_os = "linux", feature = "mount"))]
-            if !providers::uses_readonly_bridge(p)
+            if !providers::uses_indexed_fuse(p)
                 && let Some(session) = self.saved_session(p)
                 && let Some(binding) = session["binding"].as_str()
             {
@@ -442,7 +443,7 @@ impl App {
                 "目录已被其他进程挂载，请使用另一个空目录"
             );
             #[cfg(all(target_os = "linux", feature = "mount"))]
-            if providers::uses_readonly_bridge(p) {
+            if providers::uses_indexed_fuse(p) {
                 let process = native_mount::start(self, p, cancel)?;
                 self.mounted = Some(process);
                 return Ok(());
@@ -640,7 +641,7 @@ impl App {
                 || self
                     .connected
                     .as_ref()
-                    .is_some_and(providers::uses_readonly_bridge)
+                    .is_some_and(providers::uses_indexed_fuse)
                 || (c.backup() && c.rename && c.delete));
         value["mount"] =
             json!(supported_mount && self.backend.as_ref().is_some_and(|b| b.supports_mount()));
@@ -1075,7 +1076,7 @@ pub fn run() -> anyhow::Result<()> {
     if let Some(id) = &app.args.mount_worker {
         let p = app.profile(id)?;
         ensure!(providers::mount_supported(&p), "此连接不支持安全挂载");
-        if providers::uses_readonly_bridge(&p) {
+        if providers::uses_indexed_fuse(&p) {
             return native_mount::worker(&app, &p);
         }
         ensure!(!is_mount(&p.mount_path)?, "mount target is already mounted");

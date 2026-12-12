@@ -10,9 +10,12 @@ pub(crate) struct ReadPool {
 
 impl ReadPool {
     pub(crate) fn new() -> Self {
+        Self::with_size(4)
+    }
+    pub(crate) fn with_size(size: usize) -> Self {
         let (sender, receiver) = mpsc::channel::<ReadJob>();
         let receiver = Arc::new(Mutex::new(receiver));
-        let workers = (0..4)
+        let workers = (0..size)
             .map(|_| {
                 let receiver = Arc::clone(&receiver);
                 thread::spawn(move || {

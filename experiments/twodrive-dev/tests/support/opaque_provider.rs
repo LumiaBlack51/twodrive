@@ -24,6 +24,7 @@ pub struct OpaqueProvider {
     pub upload_delay: std::time::Duration,
     pub delete_delay: std::time::Duration,
     pub parent_browsing: bool,
+    pub manual_only: bool,
 }
 impl Default for OpaqueProvider {
     fn default() -> Self {
@@ -36,6 +37,7 @@ impl Default for OpaqueProvider {
             upload_delay: std::time::Duration::ZERO,
             delete_delay: std::time::Duration::ZERO,
             parent_browsing: false,
+            manual_only: false,
             caps: Capabilities {
                 upload: true,
                 mkdir: true,
@@ -115,6 +117,7 @@ impl CloudBackend for OpaqueProvider {
             .collect())
     }
     fn list_delta(&self, _: Option<&str>) -> anyhow::Result<DeltaResult> {
+        ensure!(!self.manual_only, "no delta for manual provider");
         Ok(DeltaResult {
             entries: self.list_all()?,
             deleted_remote_ids: vec![],
@@ -212,6 +215,22 @@ impl CloudBackend for OpaqueProvider {
     }
 }
 impl Provider for OpaqueProvider {
+    fn manual_upload_supported(&self) -> bool {
+        self.manual_only
+    }
+    fn manual_upload(
+        &self,
+        path: &str,
+        source: &Path,
+        id: Option<&str>,
+        version: Option<&str>,
+        progress: Progress,
+    ) -> anyhow::Result<MetadataEntry> {
+        ensure!(self.manual_only, "unexpected manual upload");
+        self.upload_file_with_version(path, source, id, version, &mut |n, total| {
+            progress(n, total)
+        })
+    }
     fn browse_parent_metadata(&self) -> bool {
         self.parent_browsing
     }
@@ -237,6 +256,7 @@ impl Provider for OpaqueProvider {
         if let Some(gate) = &self.mutation_gate {
             drop(gate.lock().unwrap_or_else(|e| e.into_inner()));
         }
+        ensure!(!self.manual_only, "unexpected conditional upload");
         std::thread::sleep(self.upload_delay);
         self.upload_file_with_version(path, source, id, version, &mut |done, total| {
             progress(done, total)

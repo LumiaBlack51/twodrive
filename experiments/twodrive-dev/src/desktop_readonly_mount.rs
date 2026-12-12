@@ -1,9 +1,11 @@
-//! Owned account mount: Linux FUSE or Windows WinFsp over the Provider bridge.
+//! Owned account mount: Linux indexed TwoDrive FUSE or Windows WinFsp over WebDAV.
 use super::*;
 use std::path::Component;
 #[cfg(windows)]
 use std::path::Prefix;
-use twodrive_dev::{rclone_drive, readonly_mount::Bridge, state::random_secret};
+use twodrive_dev::state::random_secret;
+#[cfg(windows)]
+use twodrive_dev::{rclone_drive, readonly_mount::Bridge};
 
 fn lifecycle(stage: &str) {
     if std::env::var_os("TWODRIVE_MOUNT_TRACE").is_some() {
@@ -111,15 +113,22 @@ fn validate_target(path: &Path, private: &Path, protected: &[PathBuf]) -> anyhow
 }
 pub(super) fn start(app: &App, p: &Profile, cancel: &AtomicBool) -> anyhow::Result<Process> {
     ensure!(installed(), "{}", missing_driver());
+    #[cfg(windows)]
     rclone_drive::binary()?;
     validate_target(
         &p.mount_path,
         &app.state.dir,
         &providers::protected_paths(p)?,
     )?;
+    let existing = app.cache(p, false)?;
     ensure!(
-        app.cache(p, false)?["legacy_pending"].as_u64().unwrap_or(0) == 0,
+        existing["legacy_pending"].as_u64().unwrap_or(0) == 0,
         "旧挂载缓存仍有待处理数据，请先恢复原挂载"
+    );
+    #[cfg(target_os = "linux")]
+    ensure!(
+        existing["vfs_pending"] == 0,
+        "旧挂载仍有待上传或无法识别的缓存，已保留，请先用原版恢复"
     );
     let mut command = Command::new(std::env::current_exe()?);
     command
@@ -156,6 +165,8 @@ pub(super) fn start(app: &App, p: &Profile, cancel: &AtomicBool) -> anyhow::Resu
                     && reply["revision"] == p.revision,
                 "挂载身份检查失败"
             );
+            #[cfg(target_os = "linux")]
+            watch_mount(&process, &p.mount_path, &reply)?;
             return Ok(process);
         }
         ensure!(
@@ -182,12 +193,14 @@ pub(super) fn stop(process: &mut Process) -> anyhow::Result<()> {
     }
     Ok(())
 }
+#[cfg(windows)]
 struct Control {
     client: reqwest::blocking::Client,
     url: String,
     username: String,
     password: String,
 }
+#[cfg(windows)]
 impl Control {
     fn call(&self, endpoint: &str, args: Value) -> anyhow::Result<Value> {
         let response = self
@@ -214,6 +227,7 @@ impl Control {
         serde_json::from_slice(&bytes).context("invalid local mount response")
     }
 }
+#[cfg(windows)]
 fn start_component(
     exe: &Path,
     bridge_address: std::net::SocketAddr,
@@ -246,11 +260,7 @@ fn start_component(
     command
         .args([
             "rcd",
-            if cfg!(windows) {
-                "--config=NUL"
-            } else {
-                "--config=/dev/null"
-            },
+            "--config=NUL",
             "--ask-password=false",
             "--log-level=ERROR",
             "--stats=0",
@@ -330,143 +340,245 @@ pub(super) fn worker(app: &App, p: &Profile) -> anyhow::Result<()> {
     } else {
         "linux-readonly"
     }))?;
-    #[cfg(target_os = "linux")]
-    let _target = LinuxTarget::prepare(&p.mount_path)?;
+
     let _lock = cache.run_lock()?;
     let writable = backend.manual_upload_supported();
-    let persistent = State::new(account_cache(app, p, &binding).join("vfs"))?;
-    let recovery = account_cache(app, p, &binding).join("write-recovery");
-    if writable && dirty_cache(&persistent.dir)? == 0 && recovery.join("observed.json").exists() {
+    let root = account_cache(app, p, &binding);
+    let recovery = root.join("write-recovery");
+    let old_vfs = root.join("vfs");
+    let dirty = dirty_cache(&old_vfs)?;
+    #[cfg(target_os = "linux")]
+    ensure!(
+        dirty == 0,
+        "旧挂载仍有待上传或无法识别的缓存，已保留，请先用原版恢复"
+    );
+    let status = twodrive_dev::mount_write::recovery_status(&recovery)?;
+    if writable
+        && dirty == 0
+        && status["editor_pending"] == 0
+        && status["files"] == 0
+        && recovery.join("observed.json").try_exists()?
+    {
         fs::remove_file(recovery.join("observed.json"))?;
     }
-    let bridge = if matches!(p.kind.as_str(), "icloud" | "baidu") {
-        Bridge::start_indexed(
-            backend,
-            &cache.dir,
-            writable.then_some(recovery.as_path()),
-            p.kind == "icloud",
-        )?
-    } else if writable {
-        Bridge::start_writable(backend, &cache.dir, &recovery)?
-    } else {
-        Bridge::start(backend, &cache.dir)?
-    };
-    let (mut component, control) = start_component(
-        &rclone_drive::binary()?,
-        bridge.address,
-        &bridge.token,
-        &persistent.dir,
-    )?;
-    // Linux navigation should not discard a just-loaded read-only directory
-    // after a brief visit elsewhere. Edits retain the short coherence window.
-    let directory_cache_time = if cfg!(target_os = "linux") && !writable {
-        "30s"
-    } else {
-        "5s"
-    };
-    let options = json!({"fs":"TWODRIVE:","mountPoint":p.mount_path,"mountOpt":{"VolName":"TwoDrive"},"vfsOpt":{"ReadOnly":!writable,"CacheMode":if writable{3}else{0},"WriteBack":"0s","DirCacheTime":directory_cache_time,"CacheMaxAge":"24h","CachePollInterval":"5s"}});
     #[cfg(target_os = "linux")]
-    let options = {
-        ensure!(
-            !WORKER_TERMINATING.load(Ordering::Relaxed),
-            "挂载所属引擎已退出"
+    {
+        run_indexed(
+            p,
+            backend,
+            &cache,
+            &binding,
+            writable.then_some(recovery.as_path()),
+        )
+    }
+    #[cfg(windows)]
+    {
+        let persistent = State::new(old_vfs)?;
+        let bridge = if matches!(p.kind.as_str(), "icloud" | "baidu") {
+            Bridge::start_indexed(
+                backend,
+                &cache.dir,
+                writable.then_some(recovery.as_path()),
+                p.kind == "icloud",
+            )?
+        } else if writable {
+            Bridge::start_writable(backend, &cache.dir, &recovery)?
+        } else {
+            Bridge::start(backend, &cache.dir)?
+        };
+        let (mut component, control) = start_component(
+            &rclone_drive::binary()?,
+            bridge.address,
+            &bridge.token,
+            &persistent.dir,
+        )?;
+        let options = json!({"fs":"TWODRIVE:","mountPoint":p.mount_path,"mountOpt":{"VolName":"TwoDrive"},"vfsOpt":{"ReadOnly":!writable,"CacheMode":if writable{3}else{0},"WriteBack":"0s","DirCacheTime":"5s","CacheMaxAge":"24h","CachePollInterval":"5s"}});
+        control.call("mount/mount", options)?;
+        println!(
+            "{}",
+            json!({"ready":true,"profile":p.id,"revision":p.revision})
         );
-        let mut options = options;
-        options["mountOpt"]["DeviceName"] = json!(_target.device);
-        options
-    };
-    control.call("mount/mount", options)?;
-    println!(
-        "{}",
-        json!({"ready":true,"profile":p.id,"revision":p.revision})
+        std::io::stdout().flush()?;
+        lifecycle("worker-ready");
+        let (send, receive) = mpsc::channel();
+        thread::spawn(move || {
+            for line in std::io::stdin().lock().lines() {
+                lifecycle("worker-input-line");
+                if line.is_ok_and(|line| line == "unmount") && send.send(()).is_err() {
+                    return;
+                }
+            }
+            let _ = send.send(()); // Parent pipe closed: never leave a native mount.
+        });
+        let mut unmount_requested = false;
+        let mut sample = Instant::now() - Duration::from_secs(2);
+        let mut last_write_status = (0, false);
+        loop {
+            ensure!(component.0.try_wait()?.is_none(), "挂载组件已退出");
+            if writable && sample.elapsed() >= Duration::from_secs(1) {
+                // vfs/stats walks and locks the entire directory tree. A slow
+                // directory can then stall unrelated browsing and the status UI.
+                let (pending, error, status_error) =
+                    sampled_write_status(last_write_status, control.call("vfs/queue", json!({})));
+                last_write_status = (pending, error);
+                persistent.save(
+                    "status.json",
+                    &json!({"pending":pending,"error":error,"status_error":status_error}),
+                )?;
+                sample = Instant::now();
+            }
+            match receive.recv_timeout(Duration::from_millis(200)) {
+                Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    unmount_requested = true;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            if unmount_requested {
+                if writable
+                    && (dirty_cache(&persistent.dir)? > 0
+                        || twodrive_dev::mount_write::recovery_status(&recovery)?["editor_pending"]
+                            .as_u64()
+                            .unwrap_or(0)
+                            > 0)
+                {
+                    continue;
+                }
+                lifecycle("worker-unmount-rpc");
+                let mut unmounted = control
+                    .call("mount/unmount", json!({"mountPoint":p.mount_path}))
+                    .is_ok();
+                // A lost reply may follow an accepted unmount. Only this private,
+                // PID-verified component owns its mount table; never detach an
+                // arbitrary filesystem or treat an unknown component as success.
+                if !unmounted {
+                    let empty = control
+                        .call("mount/listmounts", json!({}))
+                        .ok()
+                        .is_some_and(|reply| {
+                            reply["mountPoints"].as_array().is_some_and(Vec::is_empty)
+                        });
+                    let detached = !p.mount_path.exists();
+                    unmounted = empty && detached;
+                }
+                if unmounted {
+                    persistent.save("status.json", &json!({"pending":0,"error":false}))?;
+                    lifecycle("worker-unmount-ack");
+                    let _ = control.call("core/quit", json!({}));
+                    lifecycle("worker-component-quit-ack");
+                    break;
+                }
+                lifecycle("worker-unmount-retry");
+                // Keep the request latched. An early unmount can fail while
+                // the FUSE mount is settling; waiting for another stdin command
+                // would strand the parent until its stop budget expires.
+                thread::sleep(Duration::from_millis(200));
+            }
+        }
+        drop(component);
+        lifecycle("worker-component-dropped");
+        drop(bridge);
+        lifecycle("worker-bridge-dropped");
+        Ok(())
+    }
+}
+
+// The parent retains the kernel mount ID as well as the per-worker random
+// source. A SIGKILL cannot run LinuxTarget::drop in the worker.
+#[cfg(target_os = "linux")]
+fn watch_mount(process: &Process, path: &Path, reply: &Value) -> anyhow::Result<()> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let original = linux_mount_info(path)?.context("未检测到挂载")?;
+    ensure!(
+        original.1 == "fuse"
+            && original.2.starts_with("twodrive-native-")
+            && reply["source"] == original.2,
+        "挂载来源不匹配"
     );
-    std::io::stdout().flush()?;
-    lifecycle("worker-ready");
-    let (send, receive) = mpsc::channel();
+    let path = path.to_owned();
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, process.0.id(), 0) } as i32;
+    if fd < 0 {
+        return Ok(());
+    }
+    let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
     thread::spawn(move || {
-        for line in std::io::stdin().lock().lines() {
-            lifecycle("worker-input-line");
-            if line.is_ok_and(|line| line == "unmount") && send.send(()).is_err() {
+        let mut poll = libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        while unsafe { libc::poll(&mut poll, 1, -1) } < 0 {
+            if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
                 return;
             }
         }
-        let _ = send.send(()); // Parent pipe closed: never leave a native mount.
+        if linux_mount_info(&path).ok().flatten() == Some(original) {
+            let _ = Command::new("fusermount3")
+                .args(["-u", "--"])
+                .arg(path)
+                .status();
+        }
     });
-    let mut unmount_requested = false;
-    let mut sample = Instant::now() - Duration::from_secs(2);
-    let mut last_write_status = (0, false);
-    loop {
-        #[cfg(target_os = "linux")]
-        if WORKER_TERMINATING.load(Ordering::Relaxed) {
-            unmount_requested = true;
-        }
-        ensure!(component.0.try_wait()?.is_none(), "挂载组件已退出");
-        if writable && sample.elapsed() >= Duration::from_secs(1) {
-            // vfs/stats walks and locks the entire directory tree. A slow
-            // directory can then stall unrelated browsing and the status UI.
-            let (pending, error, status_error) =
-                sampled_write_status(last_write_status, control.call("vfs/queue", json!({})));
-            last_write_status = (pending, error);
-            persistent.save(
-                "status.json",
-                &json!({"pending":pending,"error":error,"status_error":status_error}),
-            )?;
-            sample = Instant::now();
-        }
-        match receive.recv_timeout(Duration::from_millis(200)) {
-            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                unmount_requested = true;
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-        }
-        if unmount_requested {
-            if writable
-                && (dirty_cache(&persistent.dir)? > 0
-                    || twodrive_dev::mount_write::recovery_status(&recovery)?["editor_pending"]
-                        .as_u64()
-                        .unwrap_or(0)
-                        > 0)
-            {
-                continue;
-            }
-            lifecycle("worker-unmount-rpc");
-            let mut unmounted = control
-                .call("mount/unmount", json!({"mountPoint":p.mount_path}))
-                .is_ok();
-            // A lost reply may follow an accepted unmount. Only this private,
-            // PID-verified component owns its mount table; never detach an
-            // arbitrary filesystem or treat an unknown component as success.
-            if !unmounted {
-                let empty = control
-                    .call("mount/listmounts", json!({}))
-                    .ok()
-                    .is_some_and(|reply| {
-                        reply["mountPoints"].as_array().is_some_and(Vec::is_empty)
-                    });
-                #[cfg(target_os = "linux")]
-                let detached = !is_mount(&p.mount_path)?;
-                #[cfg(windows)]
-                let detached = !p.mount_path.exists();
-                unmounted = empty && detached;
-            }
-            if unmounted {
-                persistent.save("status.json", &json!({"pending":0,"error":false}))?;
-                lifecycle("worker-unmount-ack");
-                let _ = control.call("core/quit", json!({}));
-                lifecycle("worker-component-quit-ack");
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn run_indexed(
+    p: &Profile,
+    backend: Backend,
+    cache: &State,
+    binding: &str,
+    spool: Option<&Path>,
+) -> anyhow::Result<()> {
+    let target = LinuxTarget::prepare(&p.mount_path)?;
+    ensure!(
+        !WORKER_TERMINATING.load(Ordering::Relaxed),
+        "挂载所属引擎已退出"
+    );
+    let mut session = twodrive_dev::readonly_mount::mount_indexed(
+        backend,
+        &cache.dir,
+        spool,
+        p.kind == "icloud",
+        &target.path,
+        target.device.clone(),
+    )?;
+    cache.save(
+        "native-owner.json",
+        &json!({"source":target.device,"binding":binding,"path":target.path}),
+    )?;
+    let runner = thread::spawn(move || session.run());
+    println!(
+        "{}",
+        json!({"ready":true,"profile":p.id,"revision":p.revision,"source":target.device})
+    );
+    std::io::stdout().flush()?;
+    thread::spawn(|| {
+        for line in std::io::stdin().lock().lines() {
+            if line.is_err() || line.is_ok_and(|value| value == "unmount") {
                 break;
             }
-            lifecycle("worker-unmount-retry");
-            // Keep the request latched. An early Linux unmount can fail while
-            // the FUSE mount is settling; waiting for another stdin command
-            // would strand the parent until its stop budget expires.
-            thread::sleep(Duration::from_millis(200));
         }
+        WORKER_TERMINATING.store(true, Ordering::Relaxed);
+    });
+    while !runner.is_finished() {
+        if WORKER_TERMINATING.load(Ordering::Relaxed) {
+            let pending = spool
+                .map(twodrive_dev::mount_write::recovery_status)
+                .transpose()?
+                .and_then(|s| s["editor_pending"].as_u64())
+                .unwrap_or(0);
+            if pending == 0 && target.owned() {
+                let _ = Command::new("fusermount3")
+                    .args(["-u", "--"])
+                    .arg(&target.path)
+                    .output();
+            }
+        }
+        thread::sleep(Duration::from_millis(100));
     }
-    drop(component);
-    lifecycle("worker-component-dropped");
-    drop(bridge);
-    lifecycle("worker-bridge-dropped");
+    runner
+        .join()
+        .map_err(|_| anyhow::anyhow!("FUSE worker stopped"))??;
     Ok(())
 }
 
@@ -498,6 +610,11 @@ struct LinuxTarget {
 }
 #[cfg(target_os = "linux")]
 impl LinuxTarget {
+    fn owned(&self) -> bool {
+        linux_mount_info(&self.path).is_ok_and(|entry| {
+            entry.is_some_and(|(_, kind, source)| kind == "fuse" && source == self.device)
+        })
+    }
     fn prepare(path: &Path) -> anyhow::Result<Self> {
         let created = !path.exists();
         if created {
@@ -506,7 +623,7 @@ impl LinuxTarget {
         Ok(Self {
             path: path.into(),
             created,
-            device: format!("twodrive-ro-{}", random_secret()),
+            device: format!("twodrive-native-{}", random_secret()),
         })
     }
 }
@@ -515,9 +632,7 @@ impl Drop for LinuxTarget {
     fn drop(&mut self) {
         // A dead FUSE can fail stat with ENOTCONN and still be kernel-mounted.
         // Only detach the exact filesystem bearing this worker's random source.
-        if linux_mount_info(&self.path).is_ok_and(|entry| {
-            entry.is_some_and(|(_, kind, source)| kind == "fuse.rclone" && source == self.device)
-        }) {
+        if self.owned() {
             let _ = Command::new("fusermount3")
                 .arg("-u")
                 .arg("--")
@@ -538,8 +653,11 @@ fn account_cache(app: &App, p: &Profile, binding: &str) -> PathBuf {
 /// not closed yet. RC upload queues alone do not include those open editors.
 fn dirty_cache(root: &Path) -> anyhow::Result<u64> {
     let meta = root.join("vfsMeta");
-    if !meta.exists() {
-        return Ok(0);
+    match fs::symlink_metadata(&meta) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e.into()),
+        Ok(m) if !m.is_dir() => return Ok(1),
+        Ok(_) => {}
     }
     let mut stack = vec![meta];
     let mut pending = 0;
@@ -550,9 +668,7 @@ fn dirty_cache(root: &Path) -> anyhow::Result<u64> {
             visited += 1;
             ensure!(visited <= 100000, "本机写入缓存项目过多，请先处理缓存");
             let kind = entry.file_type()?;
-            if kind.is_symlink() {
-                pending += 1;
-            } else if kind.is_dir() {
+            if kind.is_dir() {
                 stack.push(entry.path());
             } else if kind.is_file() {
                 if entry.metadata()?.len() > 65536 {
@@ -562,15 +678,24 @@ fn dirty_cache(root: &Path) -> anyhow::Result<u64> {
                 let value: Option<Value> = fs::read(entry.path())
                     .ok()
                     .and_then(|b| serde_json::from_slice(&b).ok());
-                if value.as_ref().is_none_or(|v| v["Dirty"] == true) {
+                if value.as_ref().is_none_or(|v| {
+                    if cfg!(target_os = "linux") {
+                        v["Dirty"] != false
+                    } else {
+                        v["Dirty"] == true
+                    }
+                }) {
                     pending += 1;
                 }
+            } else {
+                pending += 1;
             }
         }
     }
     Ok(pending)
 }
 
+#[cfg(windows)]
 fn sampled_write_status(previous: (u64, bool), reply: anyhow::Result<Value>) -> (u64, bool, bool) {
     let status = reply.and_then(|value| {
         let queue = value["queue"].as_array().context("missing upload queue")?;
@@ -600,11 +725,14 @@ pub(super) fn cache_status(app: &App, p: &Profile) -> anyhow::Result<Value> {
     let root = account_cache(app, p, &binding);
     let vfs = root.join("vfs");
     let pending = dirty_cache(&vfs)?;
+    #[cfg(windows)]
     let report: Value = fs::read(vfs.join("status.json"))
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or(json!({}));
     let recovery = twodrive_dev::mount_write::recovery_status(&root.join("write-recovery"))?;
+    #[cfg(target_os = "linux")]
+    let report = json!({"error":recovery["files"].as_u64().unwrap_or(0)>0});
     let mut directories = vec![
         app.mount_state(p)
             .join(twodrive_dev::mount_write::account_cache_directory()),
@@ -615,7 +743,7 @@ pub(super) fn cache_status(app: &App, p: &Profile) -> anyhow::Result<Value> {
         directories.push(PathBuf::from(p.option(key)).join("recovery"));
     }
     Ok(
-        json!({"bytes":recovery["bytes"],"pending":pending + recovery["editor_pending"].as_u64().unwrap_or(0),"write_error":report["error"]==true,"status_error":report["status_error"]==true,
+        json!({"bytes":recovery["bytes"],"vfs_pending":pending,"pending":pending + recovery["active"].as_u64().unwrap_or(0) + recovery["editor_pending"].as_u64().unwrap_or(0),"write_error":report["error"]==true,"status_error":report["status_error"]==true,
         "recovery_files":recovery["files"],"recovery_directories":directories,"released":0}),
     )
 }
@@ -623,7 +751,25 @@ pub(super) fn cache_status(app: &App, p: &Profile) -> anyhow::Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
     #[test]
+    fn migration_requires_clean_legacy_vfs_and_leaves_dirty_bytes_untouched() {
+        let temp = tempfile::tempdir().unwrap();
+        let vfs = temp.path();
+        let meta = vfs.join("vfsMeta/remote");
+        fs::create_dir_all(&meta).unwrap();
+        let bytes = vfs.join("edit");
+        fs::write(&bytes, b"pending").unwrap();
+        for data in [r#"{"Dirty":true}"#, "{", "{}", r#"{"Dirty":null}"#] {
+            fs::write(meta.join("edit"), data).unwrap();
+            assert_eq!(dirty_cache(vfs).unwrap(), 1);
+            assert_eq!(fs::read(&bytes).unwrap(), b"pending");
+        }
+        fs::write(meta.join("edit"), r#"{"Dirty":false}"#).unwrap();
+        assert_eq!(dirty_cache(vfs).unwrap(), 0);
+    }
+    #[test]
+    #[cfg(windows)]
     fn upload_status_distinguishes_normal_work_failed_upload_and_unavailable_probe() {
         assert_eq!(
             sampled_write_status((0, false), Ok(json!({"queue":[]}))),
@@ -770,6 +916,7 @@ mod tests {
     }
     #[test]
     #[ignore = "requires the pinned official Rclone executable; no driver or cloud account"]
+    #[cfg(windows)]
     fn official_local_control_authentication_and_readonly_options() {
         let exe = PathBuf::from(
             std::env::var_os("TWODRIVE_TEST_RCLONE").expect("TWODRIVE_TEST_RCLONE required"),

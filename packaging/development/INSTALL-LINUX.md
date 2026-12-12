@@ -9,6 +9,8 @@ python3 install-dav-desktop.py --bundle . --engine-dir . --gnome-anchor ./gnome-
 
 要求 GTK 3、会话 D-Bus 与托盘宿主；挂载需 FUSE 3。安装到当前用户，不替换稳定 OneDrive 服务，不自动启用自启动。更新前先完成活动写入并退出 dev 客户端。
 
+Linux 挂载统一使用 TwoDrive FUSE。iCloud 和百度采用按目录加载的手动编辑方式，只读配对保持只读。升级时如提示旧挂载缓存仍有待上传或无法识别的数据，请保留缓存，先在原版中确认和恢复编辑内容。iCloud 登录和云端操作仍需要随包提供的 rclone。
+
 GNOME/Zorin 的 TwoDrive 专用组件提供托盘定位。新组件首次安装可能需下一次登录桌面才加载；不要为了更新强制退出正在进行的工作。启动器在有 DISPLAY 时使用 X11（Wayland 桌面上为 XWayland），使托盘小窗口不进入 Dock/任务栏及窗口切换器。显式 GDK_BACKEND 优先；原生 GTK 3 Wayland 无法应用隐藏任务栏提示，因此显式使用该后端或无 XWayland 时不保证隐藏 Dock 图标。其他 Wayland compositor 尚未验收。
 
 连接页添加 WebDAV/NAS、PC/NAS（分享端运行 TDLink Server）、Google Drive、OneDrive、iCloud Drive 或百度网盘。Google 需用户自备桌面应用凭据 JSON；本包不含任何账号/令牌/用户 client secret。首次 Microsoft/Google 连接打开系统浏览器授权。普通 NAS 可使用它的 WebDAV 服务。详细规范/使用说明在 `docs/`，其中源码链接与历史验证链接请通过 GitHub 同版本源码阅读。
@@ -19,4 +21,4 @@ iCloud Drive 连接后默认可编辑：在现有连接表单内完成 Apple 账
 
 English: Verify SHA256SUMS and keep the whole bundle. Run the command above from `bundle` to install for this user. GNOME's new positioning component may load only on the next desktop login. The launcher prefers X11/XWayland when DISPLAY is available so the tray panel can stay out of the taskbar. Explicit GDK_BACKEND is preserved; GTK 3 native Wayland cannot apply taskbar-hiding hints. Autostart remains unchanged. Credentials are supplied by the user, never bundled. Consult `docs/` and the matching source archive for the provider/auth/upload contract and validation boundaries.
 
-On Linux with nautilus-python installed, the Files context menu offers **Always keep on this device**, **Cancel always keep**, and **Release space** on connected TwoDrive FUSE mounts. Reopen Files in a new session to load a newly installed extension.
+On Linux with nautilus-python installed, the Files context menu offers **Always keep on this device**, **Cancel always keep**, and **Release space** on connected OneDrive, Google Drive, WebDAV and writable peer mounts. The indexed TwoDrive FUSE mounts for iCloud, Baidu and read-only peers do not offer these persistent cache controls. Keep the bundled rclone for iCloud access. Preserve and resolve pending legacy VFS edits before switching. Reopen Files in a new session to load a newly installed extension.

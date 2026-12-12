@@ -63,18 +63,33 @@ impl From<&MetadataEntry> for Version {
 pub fn recovery_status(directory: &Path) -> anyhow::Result<serde_json::Value> {
     let mut count = 0u64;
     let mut bytes = 0u64;
+    let mut active = 0u64;
     if directory.exists() {
         for entry in std::fs::read_dir(directory)? {
             let entry = entry?;
             if entry.path().extension().is_some_and(|e| e == "content") {
-                count += 1;
-                bytes = bytes.saturating_add(entry.metadata()?.len());
+                let file = match File::open(entry.path()) {
+                    Ok(file) => file,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e.into()),
+                };
+                bytes = bytes.saturating_add(file.metadata()?.len());
+                // A live indexed writer holds an exclusive lock until close.
+                // On crash the kernel releases it, leaving a recovery file.
+                if cfg!(target_os = "linux")
+                    && fs2::FileExt::try_lock_shared(&file)
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
+                {
+                    active += 1;
+                } else {
+                    count += 1;
+                }
             }
         }
     }
     let (locks, lock_bytes, failed_locks) = editor_locks::pending(directory)?;
     Ok(
-        json!({"files":count + failed_locks,"bytes":bytes.saturating_add(lock_bytes),"directory":directory,"editor_pending":locks}),
+        json!({"active":active,"files":count + failed_locks,"bytes":bytes.saturating_add(lock_bytes),"directory":directory,"editor_pending":locks}),
     )
 }
 
@@ -113,11 +128,7 @@ pub(crate) async fn handle(
                 .get("Content-Length")
                 .map(|h| h.to_str()?.parse::<u64>().map_err(anyhow::Error::from))
                 .transpose()?;
-            let limit = if writer.editor_locks.is_some() && editor_locks::matches(&path) {
-                editor_locks::LIMIT
-            } else {
-                64 * 1024 * 1024 * 1024
-            };
+            let limit = writer.size_limit(&path);
             ensure!(expected.is_none_or(|n| n <= limit), "写入过大");
             let (id, mut file) = writer.spool(&path)?;
             let mut body = request.into_body();
@@ -324,18 +335,25 @@ impl Writer {
         }
         Ok(current)
     }
+    pub(crate) fn size_limit(&self, path: &str) -> u64 {
+        if self.editor_locks.is_some() && editor_locks::matches(path) {
+            editor_locks::LIMIT
+        } else {
+            64 * 1024 * 1024 * 1024
+        }
+    }
     pub(crate) fn spool(&self, path: &str) -> anyhow::Result<(String, File)> {
         valid_path(path)?;
         ensure!(path != "/", "不能写入挂载根目录");
         let status = recovery_status(&self.state.dir)?;
         ensure!(
-            status["files"].as_u64().unwrap_or(0) < 16,
+            status["files"].as_u64().unwrap_or(0) + status["active"].as_u64().unwrap_or(0) < 16,
             "待恢复文件过多，请先打开本机恢复目录处理"
         );
         let id = random_secret();
         let content = self.state.dir.join(format!("{id}.content"));
         let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
+        options.read(true).write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -349,6 +367,9 @@ impl Writer {
         Ok((id, file))
     }
     pub(crate) fn put(&self, id: &str, path: &str) -> anyhow::Result<bool> {
+        self.commit(id, path, false)
+    }
+    pub(crate) fn commit(&self, id: &str, path: &str, create_only: bool) -> anyhow::Result<bool> {
         let content = self.state.dir.join(format!("{id}.content"));
         self.backend.check_local_write()?;
         let excluded = self.backend.sync_policy().excludes_file(path);
@@ -367,7 +388,7 @@ impl Writer {
         {
             locks.put(self, id, path, &content)
         } else {
-            self.put_content(path, &content)
+            self.put_content(path, &content, create_only)
         };
         match &result {
             Ok(_) => {
@@ -383,12 +404,18 @@ impl Writer {
         }
         result.map(|_| local_only)
     }
-    fn put_content(&self, path: &str, content: &Path) -> anyhow::Result<MetadataEntry> {
+    fn put_content(
+        &self,
+        path: &str,
+        content: &Path,
+        create_only: bool,
+    ) -> anyhow::Result<MetadataEntry> {
         let _guard = self
             .mutation
             .lock()
             .map_err(|_| anyhow::anyhow!("写入锁不可用"))?;
         let expected = self.expected(path)?;
+        ensure!(!create_only || expected.is_none(), "目标已存在，拒绝覆盖");
         ensure!(!expected.as_ref().is_some_and(|m| m.is_dir), "目标是目录");
         let progress = Arc::new(|_, _| Ok(()));
         let meta = match expected {

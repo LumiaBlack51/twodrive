@@ -1590,27 +1590,11 @@ fn shutdown_cancels_a_pending_quota_refresh_and_joins_its_worker() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "mount"))]
 #[test]
-#[ignore = "requires Linux /dev/fuse and TWODRIVE_TEST_RCLONE; synthetic quota only"]
+#[ignore = "requires Linux /dev/fuse; synthetic quota only"]
 fn native_statfs_and_gio_return_while_cloud_quota_is_stalled() {
-    use std::process::{Child, Command, Stdio};
-    struct Mounted {
-        target: std::path::PathBuf,
-        process: Child,
-    }
-    impl Drop for Mounted {
-        fn drop(&mut self) {
-            let _ = Command::new("fusermount3")
-                .arg("-u")
-                .arg(&self.target)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            let _ = self.process.kill();
-            let _ = self.process.wait();
-        }
-    }
+    use std::process::{Command, Stdio};
     let root = tempfile::tempdir().unwrap();
     let mut fixture = Fixture::new(b"synthetic mount bytes");
     fixture.quota_scale = 1024 * 1024;
@@ -1625,58 +1609,16 @@ fn native_statfs_and_gio_return_while_cloud_quota_is_stalled() {
     .map(str::to_owned)
     .collect();
     fixture.hold_quota.store(true, Ordering::SeqCst);
-    let bridge =
-        Bridge::start_indexed(Backend::new(fixture.clone()), root.path(), None, false).unwrap();
+    let index = MountIndex::new(Backend::new(fixture.clone()), root.path(), None, true).unwrap();
+    let fs = index.fs.clone();
     let target = root.path().join("mount");
     std::fs::create_dir(&target).unwrap();
-    let mut command = Command::new(
-        std::env::var_os("TWODRIVE_TEST_RCLONE").expect("explicit pinned component required"),
-    );
-    for (key, _) in std::env::vars_os() {
-        if key
-            .to_string_lossy()
-            .to_ascii_uppercase()
-            .starts_with("RCLONE_")
-        {
-            command.env_remove(key);
-        }
-    }
-    let process = command
-        .args(["mount", "TWODRIVE:"])
-        .arg(&target)
-        .args([
-            "--config=/dev/null",
-            "--ask-password=false",
-            "--read-only",
-            "--vfs-cache-mode=off",
-            "--dir-cache-time=100ms",
-            "--log-level=ERROR",
-            "--retries=1",
-            "--low-level-retries=1",
-        ])
-        .env("RCLONE_CONFIG_TWODRIVE_TYPE", "webdav")
-        .env(
-            "RCLONE_CONFIG_TWODRIVE_URL",
-            format!("http://{}/", bridge.address),
-        )
-        .env("RCLONE_CONFIG_TWODRIVE_BEARER_TOKEN", &bridge.token)
-        .env("NO_PROXY", "127.0.0.1,localhost")
-        .env("no_proxy", "127.0.0.1,localhost")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let mut mount = Mounted {
-        target: target.clone(),
-        process,
-    };
-    wait_until(|| {
-        assert!(mount.process.try_wait().unwrap().is_none());
-        std::fs::read_to_string("/proc/self/mountinfo")
-            .unwrap()
-            .lines()
-            .any(|line| line.split_whitespace().nth(4) == target.to_str())
-    });
+    let session = fuser::spawn_mount2(
+        twodrive_fs::indexed::IndexedFs::new(index),
+        &target,
+        &[fuser::MountOption::RO],
+    )
+    .unwrap();
     // Include GIO's filesystem classification, not just readdir. This was the
     // missing native boundary in the earlier directory navigation regression.
     let mut probe = Command::new("/usr/bin/python3").args(["-c",
@@ -1700,7 +1642,7 @@ fn native_statfs_and_gio_return_while_cloud_quota_is_stalled() {
         timely && status.success(),
         "native filesystem classification waited for cloud quota"
     );
-    wait_until(|| bridge.fs.0.quota.lock().unwrap().sample.is_some());
+    wait_until(|| fs.0.quota.lock().unwrap().sample.is_some());
     thread::sleep(Duration::from_millis(150));
     let quota = Command::new("/usr/bin/python3").args(["-c", "import os,sys; s=os.statvfs(sys.argv[1]); assert s.f_blocks*s.f_frsize == 1000*1024*1024; assert s.f_bavail*s.f_frsize == 990*1024*1024"])
         .arg(&target).stdout(Stdio::null()).stderr(Stdio::null()).status().unwrap();
@@ -1722,7 +1664,7 @@ fn native_statfs_and_gio_return_while_cloud_quota_is_stalled() {
         );
     }
     {
-        let mut cache = bridge.fs.0.directories.lock().unwrap();
+        let mut cache = fs.0.directories.lock().unwrap();
         for sample in &mut cache.samples {
             sample.checked = Instant::now() - DIRECTORY_MAX_AGE - Duration::from_secs(60);
             sample.attempted = sample.checked;
@@ -1760,7 +1702,7 @@ fn native_statfs_and_gio_return_while_cloud_quota_is_stalled() {
         indexed.wait().unwrap().success() && timely,
         "cached native subdirectories waited for a stalled cloud refresh after expiry"
     );
-    wait_until(|| bridge.fs.0.directories.lock().unwrap().pending.is_empty());
+    wait_until(|| fs.0.directories.lock().unwrap().pending.is_empty());
     fixture.hold_download.store(true, Ordering::SeqCst);
     let mut reader = Command::new("/usr/bin/python3").args(["-c", "import pathlib,sys; assert pathlib.Path(sys.argv[1]).read_bytes() == b'synthetic mount bytes'"])
         .arg(target.join("slow.bin")).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
@@ -1793,6 +1735,7 @@ fn native_statfs_and_gio_return_while_cloud_quota_is_stalled() {
         timely && listed.success(),
         "native directory navigation waited for an unrelated held content read"
     );
+    session.join();
 }
 
 #[test]

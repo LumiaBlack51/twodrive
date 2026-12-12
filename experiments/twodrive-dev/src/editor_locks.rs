@@ -232,7 +232,11 @@ impl EditorLocks {
         };
         let result = if upload {
             writer
-                .put_content(&job.path, &self.state.dir.join(format!("{}.data", job.id)))
+                .put_content(
+                    &job.path,
+                    &self.state.dir.join(format!("{}.data", job.id)),
+                    false,
+                )
                 .map(|m| {
                     Some(RemoteVersion {
                         id: m.remote_id,
