@@ -48,6 +48,17 @@ pub trait CloudBackend: Send + Sync + 'static {
             delta_link: None,
         })
     }
+    /// Backends with paginated responses also check between requests.
+    fn list_delta_checked(
+        &self,
+        delta_link: Option<&str>,
+        check: &mut dyn FnMut() -> anyhow::Result<()>,
+    ) -> anyhow::Result<DeltaResult> {
+        check()?;
+        let result = self.list_delta(delta_link)?;
+        check()?;
+        Ok(result)
+    }
     fn download(&self, remote_id: &str) -> anyhow::Result<Vec<u8>>;
     fn download_to(
         &self,
