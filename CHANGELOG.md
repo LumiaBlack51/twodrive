@@ -4,6 +4,12 @@
 
 User-facing highlights moved from the former README. Releases hold published assets and verification notes; [debian/changelog](debian/changelog) retains package history. These entries describe changes at release time, not fresh test results or a guarantee of current behavior.
 
+## Development 0.3.5 — Stop stalled downloads and sync requests
+
+A download stops on an empty response or a range at the wrong offset. A sync that encounters a repeated page keeps its previous cursor. Recovery now looks up queued deletions and folder children directly. A pin policy check skips updates to unchanged files.
+
+This preview also protects unsynced edits. The Linux mount paces its pending-write checks if the parent exits. The desktop handles a lost quit reply. Windows native reads can be cancelled while waiting for a file.
+
 ## Development 0.1.3 — Retained cloud deletion status
 
 Includes stable 0.2.14 diagnostics and durable deletion backoff, plus the earlier stable local unlink fix. Linux mount status separates local deletion from unconfirmed/rejected cloud cleanup and offers an explicit retry action. Direct desktop file deletion retains its synchronous error behavior. Original-object access restrictions remain unresolved; permissions and targets are unchanged.

@@ -4,6 +4,7 @@ use crate::local_files::{LocalFileBridge, PublishedRead};
 use anyhow::{Context, ensure};
 use std::sync::OnceLock;
 use std::{collections::HashMap, sync::atomic::AtomicBool};
+#[path = "native_source/downloads.rs"]
 mod downloads;
 use downloads::Downloads;
 use twodrive_core::FileRecord;
@@ -188,6 +189,16 @@ impl HydrationSource for BoundPublishedSource {
         (|| -> anyhow::Result<_> {
             let root = self.root.get().context("native source root is not bound")?;
             let (initial, _) = self.publication(identity)?;
+            ensure!(
+                context.root_identity == root.identity.as_slice()
+                    && context.volume_serial == root.volume_serial
+                    && context.root_file_id == root.file_id
+                    && initial.volume_serial == Some(context.volume_serial)
+                    && initial.native_file_id.as_deref()
+                        == Some(format!("{:016x}", context.file_id).as_str())
+                    && context.file_size == initial.size,
+                "native fetch physical binding mismatch"
+            );
             let _guard = self
                 .download_gate
                 .acquire(&initial.local_id, cancelled)
@@ -198,16 +209,6 @@ impl HydrationSource for BoundPublishedSource {
             ensure!(
                 projection == initial,
                 "native publication changed while waiting"
-            );
-            ensure!(
-                context.root_identity == root.identity.as_slice()
-                    && context.volume_serial == root.volume_serial
-                    && context.root_file_id == root.file_id
-                    && projection.volume_serial == Some(context.volume_serial)
-                    && projection.native_file_id.as_deref()
-                        == Some(format!("{:016x}", context.file_id).as_str())
-                    && context.file_size == projection.size,
-                "native fetch physical binding mismatch"
             );
             let read = self.bridge.open_published_read(&record, cancelled)?;
             Ok(Some(Box::new(read) as Box<dyn HydrationRead>))

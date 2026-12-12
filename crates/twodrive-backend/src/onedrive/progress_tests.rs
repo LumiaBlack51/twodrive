@@ -44,10 +44,62 @@ fn serve<T>(
     result
 }
 
+fn partial(body: &[u8], spec: &str) -> Response<Cursor<Vec<u8>>> {
+    Response::from_data(body)
+        .with_status_code(206)
+        .with_header(tiny_http::Header::from_bytes("Content-Range", spec).unwrap())
+}
+
+#[test]
+fn a_duplicate_prefix_must_not_complete_a_same_length_file() {
+    for second in [
+        Some("bytes 0-1/4"),
+        Some("bytes 2-3/8"),
+        Some("bytes 2-2/4"),
+        None,
+    ] {
+        let mut bytes = Vec::new();
+        let (result, requests) = serve(
+            |i| {
+                if i == 0 {
+                    partial(b"ab", "bytes 0-1/4")
+                } else if let Some(spec) = second {
+                    partial(b"ab", spec)
+                } else {
+                    Response::from_data(b"ab".to_vec())
+                }
+            },
+            |graph| graph.download_sized_to("PRIVATE_ID", 4, &mut bytes, &mut |_| Ok(())),
+        );
+        assert_eq!(requests, ["bytes=0-3", "bytes=2-3"]);
+        assert!(result.is_err(), "{bytes:?} accepted with {second:?}");
+        assert_eq!(bytes, b"ab");
+    }
+}
+
+#[test]
+fn an_ignored_initial_range_may_return_the_entire_file() {
+    let mut bytes = Vec::new();
+    let (result, requests) = serve(
+        |_| Response::from_data(b"abcd".to_vec()),
+        |graph| graph.download_sized_to("PRIVATE_ID", 4, &mut bytes, &mut |_| Ok(())),
+    );
+    assert_eq!(requests, ["bytes=0-3"]);
+    assert_eq!(result.unwrap(), 4);
+    assert_eq!(bytes, b"abcd");
+}
+
 fn range(parts: &[&[u8]], size: u64) -> (anyhow::Result<u64>, Vec<u8>, Vec<String>) {
     let mut bytes = Vec::new();
     let (result, requests) = serve(
-        |i| Response::from_data(parts.get(i).copied().unwrap_or_default()).with_status_code(206),
+        |i| {
+            let Some(body) = parts.get(i) else {
+                return Response::from_data(Vec::new()).with_status_code(206);
+            };
+            let offset = parts[..i].iter().map(|chunk| chunk.len()).sum::<usize>();
+            let end = offset + body.len() - 1;
+            partial(body, &format!("bytes {offset}-{end}/{size}"))
+        },
         |graph| graph.download_sized_to("PRIVATE_ID", size, &mut bytes, &mut |_| Ok(())),
     );
     (result, bytes, requests)
@@ -88,7 +140,7 @@ fn cancellation_precedes_the_next_request() {
     for cancel_at in [0, 2] {
         let mut written = Vec::new();
         let (result, requests) = serve(
-            |_| Response::from_data(b"ab".to_vec()).with_status_code(206),
+            |_| partial(b"ab", "bytes 0-1/4"),
             |graph| {
                 graph.download_sized_to("PRIVATE_ID", 4, &mut written, &mut |done| {
                     anyhow::ensure!(done < cancel_at, "cancelled");

@@ -284,6 +284,36 @@ impl GraphBackend {
     }
 }
 
+// A same-length file assembled from two copies of the first chunk would
+// pass the metadata and final length checks. Validate each response before
+// appending it. Only the first request may fall back to a complete HTTP 200.
+fn response_limit(
+    response: &reqwest::blocking::Response,
+    start: u64,
+    end: u64,
+    size: u64,
+) -> Option<u64> {
+    let field = response.headers().get_all(reqwest::header::CONTENT_RANGE);
+    let mut headers = field.iter();
+    if response.status() == reqwest::StatusCode::OK && start == 0 && headers.next().is_none() {
+        return Some(size);
+    }
+    if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+        return None;
+    }
+    let (unit, spec) = headers.next()?.to_str().ok()?.split_once(' ')?;
+    if headers.next().is_some() || !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let (range, total) = spec.split_once('/')?;
+    let (first, last) = range.split_once('-')?;
+    let last = last.parse::<u64>().ok()?;
+    (first.parse::<u64>().ok()? == start
+        && (start..=end).contains(&last)
+        && (total == "*" || total.parse::<u64>().ok()? == size))
+        .then(|| last + 1)
+}
+
 impl CloudBackend for GraphBackend {
     fn list_all(&self) -> anyhow::Result<Vec<MetadataEntry>> {
         Ok(self.list_delta(None)?.entries)
@@ -382,26 +412,27 @@ impl CloudBackend for GraphBackend {
 
         while bytes_done < size {
             let start = bytes_done;
-            let end = (start + RANGE_CHUNK - 1).min(size - 1);
+            let end = start.saturating_add(RANGE_CHUNK - 1).min(size - 1);
             let mut response =
                 self.get_range_with_retry(&url, start, end, &mut || on_progress(bytes_done))?;
 
+            let limit = response_limit(&response, start, end, size);
             loop {
                 on_progress(bytes_done)?;
                 let read = response.read(&mut buffer)?;
                 if read == 0 {
                     break;
                 }
+                let stop = limit.ok_or_else(|| anyhow::anyhow!("invalid_content_range"))?;
+                anyhow::ensure!(read as u64 <= stop - bytes_done, "invalid_content_length");
                 writer.write_all(&buffer[..read])?;
                 bytes_done += read as u64;
                 on_progress(bytes_done)?;
-                if bytes_done >= size {
-                    break;
-                }
             }
             // A short, nonempty response resumes at the next byte. A 2xx
             // followed by immediate EOF cannot advance this range.
             anyhow::ensure!(bytes_done > start, "download_range_no_progress");
+            anyhow::ensure!(Some(bytes_done) == limit, "invalid_content_length");
         }
 
         Ok(bytes_done)
