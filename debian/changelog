@@ -1,3 +1,11 @@
+twodrive (0.2.32-1) unstable; urgency=high
+
+  * Keep complete source data before an atomic rename over another file.
+  * Protect local edits from stale remote deletion events.
+  * Avoid overwriting other clients' files during first upload.
+
+ -- Bai Lujia <198035981+LumiaBlack51@users.noreply.github.com>  Sat, 12 Dec 2026 23:42:32 +0800
+
 twodrive (0.2.31-1) unstable; urgency=high
 
   * Protect unuploaded data from eviction during FUSE path truncation.
