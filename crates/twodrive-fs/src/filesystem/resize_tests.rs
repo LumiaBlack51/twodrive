@@ -80,20 +80,22 @@ fn path_resize_recovery_never_evicts_an_unconfirmed_generation() {
         ResizeStep::Committed,
     ] {
         let (mut test, ino, db, cache) = dirty_file(&format!("resize-stop-{stop:?}"));
-        let err = test
-            .fs
-            .resize_path(ino, 5, |step| {
+        // Unwind past the error handler to model losing the mount, distinct
+        // from a catchable I/O error with the same mount still running.
+        let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            test.fs.resize_path(ino, 5, |step| {
                 if step == stop {
                     assert!(matches!(
                         fs::File::open(&cache)?.try_lock(),
                         Err(fs::TryLockError::WouldBlock)
                     ));
-                    anyhow::bail!("simulated stop");
+                    std::panic::panic_any(stop);
                 }
                 Ok(())
             })
-            .unwrap_err();
-        assert_eq!(err.to_string(), "simulated stop");
+        }))
+        .unwrap_err();
+        assert_eq!(interrupted.downcast_ref::<ResizeStep>(), Some(&stop));
         let reopened = Database::new(db.path());
         assert_eq!(reopened.release_path(PATH).unwrap(), 0);
         assert_eq!(reopened.prune_cache(0).unwrap(), 0);
@@ -246,6 +248,21 @@ fn path_resize_syncs_office_map_and_retains_closed_upload_deadline() {
         .unwrap();
     map.write(0, b"NEW!!").unwrap();
     drop(map);
+    let err = test
+        .fs
+        .resize_path(ino, old_size - 5, |step| {
+            if step == ResizeStep::Resized {
+                anyhow::bail!("Office sync unavailable");
+            }
+            Ok(())
+        })
+        .unwrap_err();
+    assert_eq!(err.to_string(), "Office sync unavailable");
+    assert!(db.upload_settling(&id).unwrap());
+    assert_eq!(
+        db.get_by_remote_id(&id).unwrap().unwrap().metadata.size,
+        old_size - 5
+    );
     test.fs.truncate_without_handle(ino, old_size - 5).unwrap();
     assert_eq!(cache.metadata().unwrap().len(), old_size);
     assert_eq!(crate::office::logical_size(&cache).unwrap(), old_size - 5);
@@ -255,4 +272,51 @@ fn path_resize_syncs_office_map_and_retains_closed_upload_deadline() {
         db.get_by_remote_id(&id).unwrap().unwrap().state,
         FileState::Dirty
     );
+}
+
+#[test]
+fn path_resize_io_errors_keep_pending_edits_recoverable_without_restart() {
+    for fail_at in [
+        ResizeStep::Claimed,
+        ResizeStep::Resized,
+        ResizeStep::BeforeCommit,
+    ] {
+        let (mut test, ino, db, cache) = dirty_file(&format!("resize-io-{fail_at:?}"));
+        let id = db.get_by_path(PATH).unwrap().unwrap().metadata.remote_id;
+        let err = test
+            .fs
+            .resize_path(ino, 5, |step| {
+                if step == fail_at {
+                    return Err(io::Error::from_raw_os_error(libc::EIO).into());
+                }
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<io::Error>().unwrap().raw_os_error(),
+            Some(libc::EIO)
+        );
+        let expected: &[u8] = if fail_at == ResizeStep::Claimed {
+            b"NEW!!extra"
+        } else {
+            b"NEW!!"
+        };
+        let row = db.get_by_remote_id(&id).unwrap().unwrap();
+        assert_eq!(row.state, FileState::Dirty);
+        assert_eq!(row.metadata.size, expected.len() as u64);
+        assert_eq!(db.release_path(PATH).unwrap(), 0);
+        assert_eq!(fs::read(&cache).unwrap(), expected);
+        assert_eq!(
+            recover_dirty_uploads(&db, test.fs.backend.as_ref()).unwrap(),
+            1
+        );
+        let saved = db.get_by_remote_id(&id).unwrap().unwrap();
+        assert_eq!(
+            test.fs
+                .backend
+                .download(saved.cloud_remote_id.as_ref().unwrap())
+                .unwrap(),
+            expected
+        );
+    }
 }

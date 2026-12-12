@@ -570,6 +570,8 @@ impl<B: CloudBackend> TwoDriveFs<B> {
         if fresh {
             fs::File::open(&self.cache_dir)?.sync_all()?;
         }
+        let mut office = crate::office::Office::open(&cache_path)?;
+        let before = crate::office::handle_size(&cache_path, &file, office.as_ref())?;
         let claim = match self.db.claim_path_resize(&record, &cache_path, size) {
             Ok(claim) => claim,
             Err(err) => {
@@ -580,23 +582,45 @@ impl<B: CloudBackend> TwoDriveFs<B> {
                 return Err(err);
             }
         };
-        #[cfg(test)]
-        step(ResizeStep::Claimed)?;
-        let mut office = crate::office::Office::open(&cache_path)?;
-        if let Some(o) = &mut office {
-            o.truncate(size)?;
-        } else {
-            file.set_len(size)?;
-        }
-        #[cfg(test)]
-        step(ResizeStep::Resized)?;
-        if let Some(o) = office {
-            o.sync()?;
-        }
-        file.sync_all()?;
-        #[cfg(test)]
-        step(ResizeStep::BeforeCommit)?;
+        let mut resized = false;
+        let result = (|| -> anyhow::Result<()> {
+            #[cfg(test)]
+            step(ResizeStep::Claimed)?;
+            if let Some(o) = &mut office {
+                o.truncate(size)?;
+            } else {
+                file.set_len(size)?;
+            }
+            resized = true;
+            #[cfg(test)]
+            step(ResizeStep::Resized)?;
+            if let Some(o) = &office {
+                o.sync()?;
+            }
+            file.sync_all()?;
+            #[cfg(test)]
+            step(ResizeStep::BeforeCommit)?;
+            Ok(())
+        })();
         check_file()?;
+        if let Err(err) = &result {
+            let current = crate::office::handle_size(&cache_path, &file, office.as_ref())?;
+            if !resized && current == before {
+                claim.restore()?;
+                if fresh {
+                    drop(file);
+                    let _ = self.db.remove_unreferenced_cache(&cache_path);
+                }
+                return result;
+            }
+            // set_len and the Office transaction are atomic. A failed sync
+            // still leaves the new length visible. Keep it recoverable by the
+            // live dirty sweep, without reporting success to the application.
+            anyhow::ensure!(
+                current == size,
+                "unexpected cache length after resize failure: {err}"
+            );
+        }
         let writer_open = self.write_handles.values().any(|h| {
             h.record_remote_id == record.metadata.remote_id
                 && h.cache_path == cache_path
@@ -605,9 +629,10 @@ impl<B: CloudBackend> TwoDriveFs<B> {
                 && !h.uploaded
         });
         claim.finish(writer_open)?;
+        self.inodes.replace_size(ino, size);
+        result?;
         #[cfg(test)]
         step(ResizeStep::Committed)?;
-        self.inodes.replace_size(ino, size);
         if !writer_open && !self.db.excludes_upload(&record) {
             self.upload_pool.enqueue(record.metadata.remote_id)?;
         }
