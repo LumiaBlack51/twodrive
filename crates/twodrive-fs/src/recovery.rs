@@ -166,10 +166,10 @@ pub fn recover_dirty_record<B: CloudBackend>(
         &record.metadata.name,
         Some(record.metadata.size),
     );
-    let mut send = |_source: &mut std::fs::File| {
+    let mut send = |source: &Path| {
         backend.upload_file_with_version(
             &record.metadata.path,
-            &cache_path,
+            source,
             record_upload_remote_id(&record),
             record_upload_etag(&record).as_deref(),
             &mut |done, total| {
@@ -178,7 +178,6 @@ pub fn recover_dirty_record<B: CloudBackend>(
             },
         )
     };
-    let mut snapshot = fs::File::open(&cache_path)?;
     let uploaded_result = if record.cloud_remote_id.is_none() {
         CreateClaim {
             db,
@@ -187,9 +186,9 @@ pub fn recover_dirty_record<B: CloudBackend>(
             cache: &cache_path,
             deleting: false,
         }
-        .upload(backend, &mut snapshot, occupied, send)
+        .upload(backend, &cache_guard, occupied, send)
     } else {
-        send(&mut snapshot).map(UploadReceipt::Provider)
+        send(&cache_path).map(UploadReceipt::Provider)
     };
     drop(activity);
     match uploaded_result {
