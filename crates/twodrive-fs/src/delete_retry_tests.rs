@@ -97,3 +97,97 @@ fn persistent_delete_denial_is_not_requeued_or_executed_until_due_or_manual_retr
     assert_eq!(backend.calls.load(Ordering::SeqCst), 2);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn single_delete_does_not_decode_unrelated_tombstones() {
+    let root = std::env::temp_dir().join(format!("td-delete-one-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let db = Database::new(root.join("db"));
+    db.init().unwrap();
+    db.queue_remote_delete("denied-id", "/target").unwrap();
+    // Invalid u16 gives a deterministic signal if an unrelated row is decoded.
+    rusqlite::Connection::open(db.path()).unwrap().execute(
+        "INSERT INTO pending_deletes(remote_id,path,queued_unix,last_status) VALUES('other','/other',0,70000)",[]).unwrap();
+    let backend = Backend {
+        deny: AtomicBool::new(false),
+        calls: AtomicUsize::new(0),
+    };
+    assert!(db.pending_deletes().is_err());
+    assert!(recover_pending_delete_id(&db, &backend, "denied-id").unwrap());
+    assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
+    assert!(db.is_pending_delete("other", "/other").unwrap());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn enumerated_delete_rechecks_retirement_retry_and_replacement_before_acting() {
+    use crate::recovery::recover_queued_delete;
+    let root = std::env::temp_dir().join(format!("td-delete-reread-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let db = Database::new(root.join("db"));
+    db.init().unwrap();
+    let writer = Database::new(db.path());
+    let backend = Backend {
+        deny: AtomicBool::new(false),
+        calls: AtomicUsize::new(0),
+    };
+    db.queue_remote_delete("denied-id", "/first").unwrap();
+    let queued = db.pending_deletes().unwrap().remove(0);
+    writer
+        .defer_pending_delete("denied-id", Some(403), DeleteFailureKind::Permission, 0)
+        .unwrap();
+    assert!(!recover_queued_delete(&db, &backend, &queued).unwrap());
+    writer.remove_pending_delete("denied-id").unwrap();
+    assert!(!recover_queued_delete(&db, &backend, &queued).unwrap());
+    let cache = root.join("replacement");
+    std::fs::write(&cache, b"keep").unwrap();
+    let new = writer
+        .create_local_file("denied-id", "/first", &cache)
+        .unwrap();
+    writer
+        .bind_cloud_identity(&new.metadata.remote_id, "other", "v2")
+        .unwrap();
+    writer.queue_pending_delete(&new).unwrap();
+    assert!(!recover_queued_delete(&db, &backend, &queued).unwrap());
+    assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        db.pending_delete_by_id("denied-id")
+            .unwrap()
+            .unwrap()
+            .cloud_remote_id
+            .as_deref(),
+        Some("other")
+    );
+    assert_eq!(std::fs::read(&cache).unwrap(), b"keep");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn waiting_delete_accepts_a_direct_create_acknowledgement() {
+    let root = std::env::temp_dir().join(format!("td-delete-ack-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let db = Database::new(root.join("db"));
+    db.init().unwrap();
+    let cache = root.join("cache");
+    std::fs::write(&cache, b"edit").unwrap();
+    let local = "local-upload-1";
+    db.create_local_file(local, "/one", &cache).unwrap();
+    db.mark_dirty_with_size(local, 4).unwrap();
+    let old = db.get_by_path("/one").unwrap().unwrap();
+    assert!(db.begin_upload(&old).unwrap());
+    db.queue_pending_delete(&old).unwrap();
+    let queued = db.pending_deletes().unwrap().remove(0);
+    let writer = Database::new(db.path());
+    let ack = MetadataEntry::new_file("denied-id", "/one", 4, 1, "response");
+    assert!(writer.complete_deleted_upload(local, &ack).unwrap());
+    let backend = Backend {
+        deny: AtomicBool::new(false),
+        calls: AtomicUsize::new(0),
+    };
+    assert!(crate::recovery::recover_queued_delete(&db, &backend, &queued).unwrap());
+    assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
+    assert!(db.pending_deletes().unwrap().is_empty());
+    assert!(!cache.exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
