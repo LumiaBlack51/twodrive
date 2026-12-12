@@ -1,8 +1,33 @@
 # TwoDrive 故障记录
 
+## TD-20261212-04：排除备份改名后首次写入再次丢失版本基线
+
+- 日期与环境：2026-12-12，Development ad78084 的 Debian package，Linux。状态：已定位可复现的竞态，本地修复验证通过。
+- 关联：TD-20261111-20 处理 Dirty 到 Uploading 的同代领取。本次验证了首次写入前上传已经完成的相邻时序，先前的版本校验继续保留。
+
+### 症状与触发条件
+
+[Debian 构建](https://github.com/LumiaBlack51/twodrive/actions/runs/48945491111/job/150540262039) 中，`excluded_backup_does_not_block_new_original_save_across_retries_and_restart` 在把 .bak 文件改回普通名称后，首次写入报告基线发生变化。普通重跑未稳定复现。
+
+### 根因与证据
+
+备份已与云端文件解绑，但还有未写入的打开句柄。原逻辑只对已修改句柄保留 Writing。改名直接令记录进入 Dirty 后，后台可以在首次写入前完成创建并绑定云端 ID 和 ETag。将恢复扫描明确放在改名与首次写入之间，旧版断言得到 Cached。托管日志没有记录每个线程的执行顺序，无法确认线上这一次的全部中间状态。
+
+### 解决办法与恢复操作
+
+对于已解绑且仍有写入句柄的本机排除文件，改名时在同一条受约束的数据库更新中设置 Writing，核对文件身份、缓存、路径和版本。由最后的写入句柄关闭时入队，即使改名后未再写入也保留上传意图。未操作用户文件或服务。
+
+### 验证结果与边界
+
+新回归在恢复扫描后仍为 Writing，云端没有中间版本，关闭后保存完整内容且原件未变化。合成 core 73 项和 twodrive-fs 95 项通过，后者默认忽略 13 项。未验证真实 OneDrive。
+
+### 防复发措施与交付记录
+
+保留原用例及显式恢复扫描，不放宽写入基线检查。随 [PR #106](https://github.com/LumiaBlack51/twodrive/pull/106) 提交，提交哈希与发布待补充。
+
 ## TD-20261212-03：Windows 预览 CI 缺少 Flutter SDK 解压命令
 
-- 日期与环境：2026-12-12，PR #106，windows-latest 实际分配 windows-2025-vs2026 20261207.335.1。状态：已复现，修复待托管验证。
+- 日期与环境：2026-12-12，PR #106，windows-latest 实际分配 windows-2025-vs2026 20261207.335.1。状态：已复现，Windows 托管验证通过。
 - 关联：TD-20261104-04 涉及平台测试依赖，本次失败在项目编译前的 SDK 安装阶段。
 
 ### 症状与触发条件
@@ -19,11 +44,11 @@ Windows 预览和桌面工作流在安装 Flutter 前检查 unzip，仅在缺失
 
 ### 验证结果与边界
 
-两份工作流已检查调用顺序。本地 Bash 语法、实际 ZIP 提取和模拟安装器的缺命令分支通过。Windows 安装与完整构建结果以该 PR 最新运行记录为准。
+两份工作流已检查调用顺序。本地 Bash 语法、实际 ZIP 提取和模拟安装器的缺命令分支通过。[Windows 预览](https://github.com/LumiaBlack51/twodrive/actions/runs/48945491107/job/150540205686)和[桌面任务](https://github.com/LumiaBlack51/twodrive/actions/runs/48945491132/job/150540206027)均已在 ad78084 通过。
 
 ### 防复发措施与交付记录
 
-保留 [解压回归](../scripts/ensure-windows-unzip.sh)，即使 SDK 命中缓存也要执行。随 [PR #106](https://github.com/LumiaBlack51/twodrive/pull/106) 提交，修复提交哈希待补充，未发布。
+保留 [解压回归](../scripts/ensure-windows-unzip.sh)，即使 SDK 命中缓存也要执行。随 [PR #106](https://github.com/LumiaBlack51/twodrive/pull/106) 提交，修复提交 ad78084，未发布。
 
 ## TD-20261212-01：Linux Development 部分挂载依赖 rclone VFS
 

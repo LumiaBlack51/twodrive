@@ -134,7 +134,9 @@ impl<B: CloudBackend> TwoDriveFs<B> {
         if !record.metadata.is_dir && self.db.excludes_file_name(newname) {
             self.ensure_cached(&record)?;
         }
-        if record.state == FileState::LocalOnly
+        let destination = self.db.get_by_path(&new_path)?;
+        if (destination.is_some() || record.cloud_remote_id.is_some())
+            && record.state == FileState::LocalOnly
             && !self.db.excludes_file_name(newname)
             && self.write_handles.values().any(|handle| {
                 handle.record_remote_id == record.metadata.remote_id
@@ -146,7 +148,7 @@ impl<B: CloudBackend> TwoDriveFs<B> {
             self.db
                 .mark_state(&record.metadata.remote_id, FileState::Writing)?;
         }
-        if let Some(target) = self.db.get_by_path(&new_path)? {
+        if let Some(target) = destination {
             if target.metadata.remote_id == record.metadata.remote_id {
                 // A cloud refresh may already have moved this identity while
                 // the source directory still exposes its old inode. Refresh
@@ -223,12 +225,32 @@ impl<B: CloudBackend> TwoDriveFs<B> {
             return Ok(());
         }
 
-        self.db
-            .move_subtree_and_queue(&record.metadata.remote_id, &new_path)?;
+        let promoting_writer = record.state == FileState::LocalOnly
+            && record.cloud_remote_id.is_none()
+            && !self.db.excludes_file_name(newname)
+            && self.write_handles.values().any(|h| {
+                !h.unlinked
+                    && !h.uploaded
+                    && h.record_remote_id == record.metadata.remote_id
+                    && Some(&h.cache_path) == record.cache_path.as_ref()
+            });
+        if promoting_writer {
+            self.db.promote_open_local_file(&record, &new_path)?;
+        } else {
+            self.db
+                .move_subtree_and_queue(&record.metadata.remote_id, &new_path)?;
+        }
         for handle in self.write_handles.values_mut().filter(|handle| {
             handle.record_remote_id == record.metadata.remote_id && !handle.unlinked
         }) {
             handle.path = new_path.clone();
+            if promoting_writer
+                && !handle.uploaded
+                && Some(&handle.cache_path) == record.cache_path.as_ref()
+            {
+                // Closing without another write must still publish the rename.
+                handle.changed = true;
+            }
             if record.state == FileState::LocalOnly {
                 handle.base_etag = record_upload_etag(&record);
             }
@@ -248,7 +270,7 @@ impl<B: CloudBackend> TwoDriveFs<B> {
             .db
             .get_by_remote_id(&record.metadata.remote_id)?
             .unwrap();
-        if !self.db.excludes_upload(&renamed) {
+        if !promoting_writer && !self.db.excludes_upload(&renamed) {
             self.upload_pool
                 .enqueue(record.metadata.remote_id.clone())?;
         }
