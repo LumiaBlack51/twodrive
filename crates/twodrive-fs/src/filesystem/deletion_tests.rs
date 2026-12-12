@@ -305,11 +305,18 @@ fn deleted_upload_restart_recovers_before_and_after_lost_acknowledgement() {
             .unwrap();
         db.mark_dirty_with_size("local-upload-old", 22).unwrap();
         let old = db.get_by_remote_id("local-upload-old").unwrap().unwrap();
-        assert!(db.begin_upload(&old).unwrap());
         if cloud_accepted {
-            backend
-                .upload_file_with_version("/lock", &cache, None, None, &mut |_, _| Ok(()))
-                .unwrap();
+            // Exercise the actual persisted create intent instead of simulating
+            // an unrelated object that happens to have the same path.
+            assert!(
+                !recover_dirty_record(&db, &backend, old.clone(), &mut |_, _| anyhow::bail!(
+                    "lost create receipt"
+                ))
+                .unwrap()
+            );
+            assert!(backend.get_metadata_by_path("/lock").unwrap().is_some());
+        } else {
+            assert!(db.begin_upload(&old).unwrap());
         }
         db.queue_pending_delete(&old).unwrap();
         drop(db);

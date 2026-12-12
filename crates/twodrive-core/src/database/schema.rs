@@ -145,6 +145,8 @@ impl Database {
             "ALTER TABLE files ADD COLUMN local_mode INTEGER",
         )?;
         for (table, column) in [
+            ("files", "upload_create_sha256"),
+            ("pending_deletes", "upload_create_sha256"),
             ("files", "upload_path"),
             ("files", "upload_target_id"),
             ("files", "upload_cache_path"),

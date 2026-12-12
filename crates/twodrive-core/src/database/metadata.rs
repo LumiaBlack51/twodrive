@@ -125,7 +125,7 @@ impl Database {
         // If a newer local generation kept this row, retire just the failed
         // generation's acknowledged claim, never its newer cache or state.
         tx.execute(
-            "UPDATE files SET upload_path = NULL, upload_target_id = NULL, upload_cache_path = NULL
+            "UPDATE files SET upload_path = NULL, upload_target_id = NULL, upload_cache_path = NULL, upload_create_sha256 = NULL
              WHERE remote_id = ?1 AND upload_path = ?2 AND upload_cache_path IS ?3
                AND upload_target_id IS NULL",
             params![
@@ -413,7 +413,7 @@ impl Database {
         tx.execute(
             r#"
             UPDATE files
-            SET upload_path = NULL, upload_target_id = NULL, upload_cache_path = NULL,
+            SET upload_path = NULL, upload_target_id = NULL, upload_cache_path = NULL, upload_create_sha256 = NULL,
                 cloud_remote_id = CASE
                     WHEN ?3 = 1 OR cloud_remote_id IS NULL THEN ?1
                     ELSE cloud_remote_id

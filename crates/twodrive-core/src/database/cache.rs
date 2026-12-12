@@ -315,6 +315,77 @@ impl Database {
         self.get_by_remote_id(&record.metadata.remote_id)
     }
 
+    /// A path lookup alone never proves ownership. Persist the digest of the
+    /// exact create request before sending, including during tombstone replay.
+    pub fn record_create_intent(
+        &self,
+        local_id: &str,
+        path: &str,
+        cache: &Path,
+        sha256: &str,
+        deleting: bool,
+    ) -> anyhow::Result<()> {
+        let sql = if deleting {
+            "UPDATE pending_deletes SET upload_create_sha256=?4
+             WHERE local_id=?1 AND upload_path=?2 AND upload_cache_path=?3 AND upload_target_id IS NULL"
+        } else {
+            "UPDATE files SET upload_create_sha256=?4
+             WHERE remote_id=?1 AND upload_path=?2 AND upload_cache_path=?3 AND upload_target_id IS NULL
+             AND state IN ('uploading','conflict') AND cache_path=?3"
+        };
+        anyhow::ensure!(
+            self.connect()?.execute(
+                sql,
+                params![local_id, path, cache.to_string_lossy(), sha256]
+            )? == 1,
+            "create claim changed before sending"
+        );
+        Ok(())
+    }
+
+    // An unlink can transfer the in-flight intent to a tombstone.
+    pub fn reject_create_intent(
+        &self,
+        local_id: &str,
+        path: &str,
+        cache: &Path,
+        sha256: &str,
+    ) -> anyhow::Result<()> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let cache = cache.to_string_lossy();
+        let values = params![local_id, path, cache, sha256];
+        tx.execute("UPDATE files SET upload_create_sha256=NULL
+             WHERE remote_id=?1 AND upload_path=?2 AND upload_cache_path=?3 AND upload_create_sha256=?4",values)?;
+        tx.execute("UPDATE pending_deletes SET upload_create_sha256=NULL
+             WHERE local_id=?1 AND upload_path=?2 AND upload_cache_path=?3 AND upload_create_sha256=?4",values)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn has_create_intent(
+        &self,
+        local_id: &str,
+        path: &str,
+        cache: &Path,
+        sha256: &str,
+        deleting: bool,
+    ) -> anyhow::Result<bool> {
+        let sql = if deleting {
+            "SELECT EXISTS(SELECT 1 FROM pending_deletes WHERE local_id=?1 AND upload_path=?2
+             AND upload_cache_path=?3 AND upload_create_sha256=?4 AND upload_target_id IS NULL)"
+        } else {
+            "SELECT EXISTS(SELECT 1 FROM files WHERE remote_id=?1 AND upload_path=?2
+             AND upload_cache_path=?3 AND upload_create_sha256=?4 AND upload_target_id IS NULL
+             AND state IN ('uploading','conflict') AND cache_path=?3)"
+        };
+        Ok(self.connect()?.query_row(
+            sql,
+            params![local_id, path, cache.to_string_lossy(), sha256],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Claim only the snapshot inspected by the worker. Network preflight can
     /// overlap a rename/replacement or a reopen on the FUSE thread.
     pub fn begin_upload(&self, record: &FileRecord) -> anyhow::Result<bool> {
@@ -325,6 +396,8 @@ impl Database {
         }
         let changed = self.connect()?.execute(
             "UPDATE files SET state = 'uploading', upload_path = path,
+                upload_create_sha256 = CASE WHEN upload_path = path AND upload_cache_path IS cache_path
+                    AND upload_target_id IS NULL AND cloud_remote_id IS NULL THEN upload_create_sha256 END,
                 upload_target_id = cloud_remote_id, upload_cache_path = cache_path
              WHERE remote_id = ?1 AND path = ?2 AND cache_path IS ?3
                AND state = ?4 AND size = ?5 AND modified_unix = ?6

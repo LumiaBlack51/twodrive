@@ -15,6 +15,56 @@ pub struct MockBackend {
 }
 
 impl MockBackend {
+    fn write_file(
+        &self,
+        path: &str,
+        content: Vec<u8>,
+        if_match: Option<&str>,
+        create_only: bool,
+    ) -> anyhow::Result<MetadataEntry> {
+        let path = normalize_cloud_path(path);
+        // Keep the precondition, identity and both representations in one
+        // critical section. Match delete's entries → files lock order.
+        let mut entries = self
+            .entries
+            .lock()
+            .map_err(|_| anyhow::anyhow!("mock entries lock is poisoned"))?;
+        let old = entries.iter().find(|entry| entry.path == path);
+        if create_only && old.is_some() {
+            let mut failure = crate::diagnostics::RequestFailure::new(
+                409,
+                crate::diagnostics::RequestOperation::Graph,
+            );
+            failure.code = "nameAlreadyExists";
+            return Err(failure.into());
+        }
+        if let Some(expected) = if_match
+            && old.is_none_or(|entry| entry.etag != expected)
+        {
+            anyhow::bail!("Graph request failed with HTTP 412 Precondition Failed");
+        }
+        anyhow::ensure!(!old.is_some_and(|e| e.is_dir), "target is a directory");
+        let revision = self.next_revision.fetch_add(1, Ordering::Relaxed);
+        let id = old
+            .map(|e| e.remote_id.clone())
+            .unwrap_or_else(|| format!("mock-upload-{revision}"));
+        let entry = MetadataEntry::new_file(
+            id.clone(),
+            path.clone(),
+            content.len() as u64,
+            now_unix(),
+            format!("mock-etag-{revision}"),
+        );
+        let mut files = self
+            .files
+            .lock()
+            .map_err(|_| anyhow::anyhow!("mock files lock is poisoned"))?;
+        files.insert(id, content);
+        entries.retain(|existing| existing.path != path);
+        entries.push(entry.clone());
+        Ok(entry)
+    }
+
     pub fn new() -> Self {
         let now = 1_719_000_000;
         let samples = vec![
@@ -105,38 +155,19 @@ impl CloudBackend for MockBackend {
         content: Vec<u8>,
         if_match: Option<&str>,
     ) -> anyhow::Result<MetadataEntry> {
-        let path = normalize_cloud_path(path);
-        // Keep the precondition, identity and both representations in one
-        // critical section. Match delete's entries → files lock order.
-        let mut entries = self
-            .entries
-            .lock()
-            .map_err(|_| anyhow::anyhow!("mock entries lock is poisoned"))?;
-        let old = entries.iter().find(|entry| entry.path == path);
-        if let Some(expected) = if_match
-            && old.is_none_or(|entry| entry.etag != expected)
-        {
-            anyhow::bail!("Graph request failed with HTTP 412 Precondition Failed");
-        }
-        anyhow::ensure!(!old.is_some_and(|e| e.is_dir), "target is a directory");
-        let revision = self.next_revision.fetch_add(1, Ordering::Relaxed);
-        let id = old
-            .map(|e| e.remote_id.clone())
-            .unwrap_or_else(|| format!("mock-upload-{revision}"));
-        let entry = MetadataEntry::new_file(
-            id.clone(),
-            path.clone(),
-            content.len() as u64,
-            now_unix(),
-            format!("mock-etag-{revision}"),
-        );
-        let mut files = self
-            .files
-            .lock()
-            .map_err(|_| anyhow::anyhow!("mock files lock is poisoned"))?;
-        files.insert(id, content);
-        entries.retain(|existing| existing.path != path);
-        entries.push(entry.clone());
+        self.write_file(path, content, if_match, false)
+    }
+
+    fn upload_file_with_version(
+        &self,
+        path: &str,
+        source: &std::path::Path,
+        remote_id: Option<&str>,
+        if_match: Option<&str>,
+        on_progress: &mut dyn FnMut(u64, u64) -> anyhow::Result<()>,
+    ) -> anyhow::Result<MetadataEntry> {
+        let entry = self.write_file(path, std::fs::read(source)?, if_match, remote_id.is_none())?;
+        on_progress(entry.size, entry.size)?;
         Ok(entry)
     }
 

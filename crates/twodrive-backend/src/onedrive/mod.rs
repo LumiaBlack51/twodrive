@@ -427,8 +427,14 @@ impl CloudBackend for GraphBackend {
 #[cfg(test)]
 mod tests;
 
-// Historical classification is deliberately unchanged, including wrapped errors.
+// Interpret structured Graph conflicts and retain legacy 412 message support.
 pub(crate) fn is_conflict_error(err: &anyhow::Error) -> bool {
+    if let Some(failure) = err.downcast_ref::<crate::diagnostics::RequestFailure>() {
+        return failure.operation == crate::diagnostics::RequestOperation::Graph
+            && (failure.status == 412
+                || (failure.status == 409
+                    && [failure.code, failure.inner_code].contains(&"nameAlreadyExists")));
+    }
     let text = err.to_string();
     text.contains("HTTP 412") || text.contains("Precondition Failed")
 }
@@ -517,8 +523,8 @@ impl GraphBackend {
         validate_graph_file_path(path)?;
         let source_metadata = fs::metadata(source_path)?;
         let size = source_metadata.len();
-        let create_only = strict && remote_id.is_none();
-        if strict {
+        let create_only = remote_id.is_none();
+        if strict || create_only {
             anyhow::ensure!(
                 if_match.is_none_or(|v| !v.trim().is_empty() && v != "*"),
                 "conditional upload requires a concrete version"
@@ -538,7 +544,7 @@ impl GraphBackend {
                 .map(|base| format!("{base}{}", &url["https://graph.microsoft.com".len()..]))
                 .unwrap_or(url);
             let content = fs::read(source_path)?;
-            let item: GraphDriveItem = retry_request(|| {
+            let item: GraphDriveItem = http::retry_file_put(remote_id.is_none(), || {
                 let request = upload_request(&self.client, &url, &access_token, if_match, &content);
                 if create_only {
                     request
