@@ -476,7 +476,8 @@ impl GraphBackend {
         }) else {
             return Ok(None);
         };
-        if saved.source_digest.as_deref() != Some(upload::source_digest(source)?.as_str()) {
+        let mut contents = upload::UploadContents::inspect(source, size)?;
+        if saved.source_digest.as_deref() != Some(contents.digest.as_str()) {
             return Ok(None);
         }
         let Some(item) = self.get_metadata_by_path(path)? else {
@@ -495,8 +496,7 @@ impl GraphBackend {
             &self.client,
             &saved.upload_url,
             path,
-            source,
-            size,
+            &mut contents,
             offset,
             progress,
         )
@@ -563,7 +563,7 @@ impl GraphBackend {
             .map(|value| value.as_secs() as i64)
             .unwrap_or_default();
         let session_key = normalize_cloud_path(path);
-        let source_digest = upload::source_digest(source_path)?;
+        let mut contents = upload::UploadContents::inspect(source_path, size)?;
         let persisted = self
             .matching_upload_session(
                 &session_key,
@@ -571,7 +571,7 @@ impl GraphBackend {
                 source_modified_unix,
                 remote_id,
                 if_match,
-                &source_digest,
+                &contents.digest,
             )?
             .filter(|session| session.create_only == create_only);
         let resumed = match persisted {
@@ -619,7 +619,7 @@ impl GraphBackend {
                     remote_id: remote_id.map(str::to_string),
                     if_match: if_match.map(str::to_string),
                     create_only,
-                    source_digest: Some(source_digest),
+                    source_digest: Some(contents.digest.clone()),
                 },
             )?;
             (session.upload_url, 0)
@@ -629,8 +629,7 @@ impl GraphBackend {
             &self.client,
             &upload_url,
             path,
-            source_path,
-            size,
+            &mut contents,
             initial_offset,
             on_progress,
         );

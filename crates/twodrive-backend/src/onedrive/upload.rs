@@ -2,6 +2,7 @@ use super::auth::random_string;
 use super::http::retry_after_delay;
 use super::model::GraphDriveItem;
 use super::paths::{encode_graph_path, percent_encode_path_segment};
+use crate::diagnostics::{RequestFailure, RequestOperation};
 use reqwest::blocking::{Client, RequestBuilder};
 use reqwest::header::{CONTENT_RANGE, IF_MATCH};
 use serde::{Deserialize, Serialize};
@@ -104,18 +105,71 @@ pub(super) struct PersistedUploadSession {
     pub(super) source_digest: Option<String>,
 }
 
-pub(super) fn source_digest(path: &Path) -> anyhow::Result<String> {
-    let mut source = fs::File::open(path)?;
-    let mut hash = Sha256::new();
-    let mut buffer = [0u8; 65536];
-    loop {
-        let count = source.read(&mut buffer)?;
-        if count == 0 {
-            break;
+/// Bind the session and each PUT to the same inspection of one open file.
+/// Older sessions only hashed the source and never checked the bytes sent,
+/// so their previously accepted fragments cannot be trusted on resume.
+pub(super) struct UploadContents {
+    file: fs::File,
+    size: u64,
+    hashes: Vec<[u8; 32]>,
+    pub(super) digest: String,
+}
+
+impl UploadContents {
+    pub(super) fn inspect(path: &Path, size: u64) -> anyhow::Result<Self> {
+        let mut file = fs::File::open(path)?;
+        let before = file.metadata()?;
+        anyhow::ensure!(before.len() == size, "local content changed before upload");
+        let mut identity = Sha256::new();
+        identity.update(size.to_le_bytes());
+        let mut hashes = Vec::new();
+        let mut remaining = size;
+        let mut buf = vec![0; size.min(UPLOAD_FRAGMENT_SIZE as u64) as usize];
+        while remaining > 0 {
+            let len = remaining.min(buf.len() as u64) as usize;
+            file.read_exact(&mut buf[..len])?;
+            let hash: [u8; 32] = Sha256::digest(&buf[..len]).into();
+            identity.update(hash);
+            hashes.push(hash);
+            remaining -= len as u64;
         }
-        hash.update(&buffer[..count]);
+        let after = file.metadata()?;
+        anyhow::ensure!(
+            after.len() == size && after.modified()? == before.modified()?,
+            "local content changed during inspection"
+        );
+        Ok(Self {
+            file,
+            size,
+            hashes,
+            digest: format!("fragments-v1:{:x}", identity.finalize()),
+        })
     }
-    Ok(format!("{:x}", hash.finalize()))
+
+    fn fragment(&mut self, offset: u64) -> anyhow::Result<Vec<u8>> {
+        // A server may request a suffix starting inside a fragment. Verify
+        // the entire original fragment before taking that suffix for the PUT.
+        let width = UPLOAD_FRAGMENT_SIZE as u64;
+        let start = offset / width * width;
+        let mut buf = vec![0; (self.size - start).min(width) as usize];
+        self.file.seek(SeekFrom::Start(start))?;
+        self.file.read_exact(&mut buf)?;
+        let hash: [u8; 32] = Sha256::digest(&buf).into();
+        anyhow::ensure!(
+            hash == self.hashes[(start / width) as usize]
+                && self.file.metadata()?.len() == self.size,
+            "local content changed during upload; retry the new revision"
+        );
+        if start != offset {
+            buf.drain(..(offset - start) as usize);
+        }
+        Ok(buf)
+    }
+}
+
+#[cfg(test)]
+pub(super) fn source_digest(path: &Path) -> anyhow::Result<String> {
+    Ok(UploadContents::inspect(path, fs::metadata(path)?.len())?.digest)
 }
 
 #[derive(Debug, Deserialize)]
@@ -198,12 +252,11 @@ pub(super) fn upload_session_file(
     client: &Client,
     upload_url: &str,
     cloud_path: &str,
-    source_path: &Path,
-    total_size: u64,
+    contents: &mut UploadContents,
     initial_offset: u64,
     on_progress: &mut dyn FnMut(u64, u64) -> anyhow::Result<()>,
 ) -> anyhow::Result<MetadataEntry> {
-    let mut file = fs::File::open(source_path)?;
+    let total_size = contents.size;
     let mut offset = initial_offset.min(total_size);
     if offset > 0 {
         on_progress(offset, total_size)?;
@@ -211,11 +264,8 @@ pub(super) fn upload_session_file(
     let mut stalled_responses = 0_u8;
 
     while offset < total_size {
-        file.seek(SeekFrom::Start(offset))?;
-        let chunk_len = (total_size - offset).min(UPLOAD_FRAGMENT_SIZE as u64) as usize;
-        let mut chunk = vec![0_u8; chunk_len];
-        file.read_exact(&mut chunk)?;
-        let end = offset + chunk_len as u64 - 1;
+        let chunk = contents.fragment(offset)?;
+        let end = offset + chunk.len() as u64 - 1;
         let content_range = format!("bytes {offset}-{end}/{total_size}");
         let mut next_offset = None;
         let mut last_error = None;
@@ -232,7 +282,8 @@ pub(super) fn upload_session_file(
                     if response.status() == reqwest::StatusCode::OK
                         || response.status() == reqwest::StatusCode::CREATED =>
                 {
-                    let item: GraphDriveItem = response.json()?;
+                    let item: GraphDriveItem =
+                        response.json().map_err(reqwest::Error::without_url)?;
                     on_progress(total_size, total_size)?;
                     return item.into_metadata_at_path(cloud_path).ok_or_else(|| {
                         anyhow::anyhow!(
@@ -241,7 +292,8 @@ pub(super) fn upload_session_file(
                     });
                 }
                 Ok(response) if response.status() == reqwest::StatusCode::ACCEPTED => {
-                    let status: GraphUploadStatus = response.json()?;
+                    let status: GraphUploadStatus =
+                        response.json().map_err(reqwest::Error::without_url)?;
                     next_offset = first_expected_offset(&status.next_expected_ranges);
                     break;
                 }
@@ -252,10 +304,10 @@ pub(super) fn upload_session_file(
                 Ok(response)
                     if response.status().as_u16() == 429 || response.status().is_server_error() =>
                 {
-                    let status = response.status();
                     let delay = retry_after_delay(response.headers(), attempt);
-                    let body = response.text().unwrap_or_default();
-                    last_error = Some(anyhow::anyhow!("HTTP {status}: {body}"));
+                    last_error = Some(
+                        RequestFailure::response(response, RequestOperation::Graph, delay).into(),
+                    );
                     if let Ok(Some(server_offset)) = query_upload_offset(client, upload_url)
                         && server_offset > offset
                     {
@@ -265,12 +317,15 @@ pub(super) fn upload_session_file(
                     sleep(delay);
                 }
                 Ok(response) => {
-                    let status = response.status();
-                    let body = response.text().unwrap_or_default();
-                    anyhow::bail!("Graph upload fragment failed with HTTP {status}: {body}");
+                    return Err(RequestFailure::response(
+                        response,
+                        RequestOperation::Graph,
+                        Duration::ZERO,
+                    )
+                    .into());
                 }
                 Err(err) => {
-                    last_error = Some(err.into());
+                    last_error = Some(err.without_url().into());
                     if let Ok(Some(server_offset)) = query_upload_offset(client, upload_url)
                         && server_offset > offset
                     {
