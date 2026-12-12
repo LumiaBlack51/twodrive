@@ -1,0 +1,275 @@
+use super::*;
+use crate::filesystem::writes::ResizeStep;
+
+const PATH: &str = "/README-cloud.txt";
+
+fn offline_edit(name: &str) -> (TestFs, u64, PathBuf) {
+    let test = TestFs::new(name);
+    let ino = test.fs.inodes.ino_for_path(PATH).unwrap();
+    let record = test.fs.record_for_ino(ino).unwrap();
+    let cache = test.fs.ensure_cached(&record).unwrap();
+    fs::write(&cache, b"NEW!!extra").unwrap();
+    test.fs
+        .db
+        .mark_dirty_with_size(&record.metadata.remote_id, 10)
+        .unwrap();
+    // Keep this upload pending until the test explicitly runs the worker.
+    test.fs
+        .upload_pool
+        .sender
+        .pending
+        .lock()
+        .unwrap()
+        .insert(format!("upload:{}", record.metadata.remote_id), false);
+    (test, ino, cache)
+}
+
+#[test]
+fn path_truncate_defers_release_until_new_bytes_are_confirmed() {
+    let (mut test, ino, cache) = offline_edit("resize-release");
+    let db = Database::new(test.fs.db.path());
+    let mut released = None;
+    test.fs
+        .resize_path(ino, 5, |step| {
+            if step == ResizeStep::Synced {
+                released = Some(db.release_path(PATH)?);
+            }
+            Ok(())
+        })
+        .unwrap();
+    let row = db.get_by_path(PATH).unwrap().unwrap();
+    assert_eq!(
+        (
+            released,
+            row.state,
+            row.metadata.size,
+            row.cache_path.as_ref(),
+            cache.exists()
+        ),
+        (Some(0), FileState::Dirty, 5, Some(&cache), true)
+    );
+    assert_eq!(fs::read(&cache).unwrap(), b"NEW!!");
+    assert!(
+        !test
+            .fs
+            .backend
+            .download(row.cloud_remote_id.as_deref().unwrap())
+            .unwrap()
+            .starts_with(b"NEW!!")
+    );
+    assert_eq!(db.pending_release_count(PATH).unwrap(), 1);
+    assert_eq!(db.finish_pending_releases().unwrap(), 0);
+    let reader = fs::File::open(&cache).unwrap();
+    reader.lock_shared().unwrap();
+    assert!(recover_dirty_record(&db, test.fs.backend.as_ref(), row, &mut |_, _| Ok(())).unwrap());
+    let uploaded = test.fs.backend.get_metadata_by_path(PATH).unwrap().unwrap();
+    assert_eq!(
+        test.fs.backend.download(&uploaded.remote_id).unwrap(),
+        b"NEW!!"
+    );
+    assert_eq!(db.finish_pending_releases().unwrap(), 0);
+    drop(reader);
+    assert_eq!(db.finish_pending_releases().unwrap(), 1);
+    assert!(!cache.exists());
+    assert_eq!(
+        db.get_by_path(PATH).unwrap().unwrap().state,
+        FileState::OnlineOnly
+    );
+}
+
+#[test]
+fn path_truncate_interruption_keeps_unconfirmed_bytes_across_restart() {
+    use ResizeStep::*;
+    for step in [Claimed, Resized, Synced, Published] {
+        let (mut test, ino, cache) = offline_edit(&format!("resize-stop-{step:?}"));
+        let db = Database::new(test.fs.db.path());
+        let result = test.fs.resize_path(ino, 5, |at| {
+            if at == step {
+                anyhow::bail!("injected interruption");
+            }
+            Ok(())
+        });
+        assert_eq!(result.unwrap_err().to_string(), "injected interruption");
+        let expected = if step == Claimed {
+            &b"NEW!!extra"[..]
+        } else {
+            b"NEW!!"
+        };
+        assert_eq!(
+            db.get_by_path(PATH).unwrap().unwrap().state,
+            if step == Published {
+                FileState::Dirty
+            } else {
+                FileState::Writing
+            }
+        );
+        // Returning an error closed the descriptor. File locks no longer help.
+        assert_eq!(db.release_path(PATH).unwrap(), 0);
+        assert_eq!(db.prune_cache(0).unwrap(), 0);
+        recover_interrupted_writes(&db).unwrap();
+        let row = db.get_by_path(PATH).unwrap().unwrap();
+        assert_eq!(row.state, FileState::Dirty);
+        assert_eq!(row.metadata.size, expected.len() as u64);
+        assert_eq!(row.cache_path.as_ref(), Some(&cache));
+        assert_eq!(db.finish_pending_releases().unwrap(), 0);
+        assert_eq!(fs::read(&cache).unwrap(), expected);
+    }
+}
+
+#[test]
+fn path_truncate_rejects_released_or_replaced_cache_after_open() {
+    for replace in [false, true] {
+        let mut test = TestFs::new(&format!("resize-lost-{replace}"));
+        let ino = test.fs.inodes.ino_for_path(PATH).unwrap();
+        let record = test.fs.record_for_ino(ino).unwrap();
+        let cache = test.fs.ensure_cached(&record).unwrap();
+        let db = Database::new(test.fs.db.path());
+        let old = cache.with_extension("original");
+        let result = test.fs.resize_path(ino, 5, |step| {
+            if step == ResizeStep::Opened {
+                if replace {
+                    fs::rename(&cache, &old)?;
+                    fs::write(&cache, b"replacement")?;
+                } else {
+                    assert_eq!(db.release_path(PATH)?, 1);
+                }
+            }
+            Ok(())
+        });
+        assert!(result.is_err());
+        let row = db.get_by_path(PATH).unwrap().unwrap();
+        assert_eq!(row.metadata.size, record.metadata.size);
+        if replace {
+            assert_eq!(fs::read(&cache).unwrap(), b"replacement");
+            assert_eq!(fs::metadata(&old).unwrap().len(), record.metadata.size);
+        } else {
+            assert_eq!(row.state, FileState::OnlineOnly);
+            assert!(row.cache_path.is_none());
+            assert!(!cache.exists());
+        }
+    }
+}
+
+#[test]
+fn path_truncate_rechecks_name_before_claim_and_publication() {
+    for stop in [ResizeStep::Opened, ResizeStep::Synced] {
+        let (mut test, ino, cache) = offline_edit(&format!("resize-rename-{stop:?}"));
+        let db = Database::new(test.fs.db.path());
+        let result = test.fs.resize_path(ino, 5, |step| {
+            if step == stop {
+                db.move_subtree_and_queue("file-readme", "/moved.txt")?;
+            }
+            Ok(())
+        });
+        assert!(result.is_err());
+        let moved = db.get_by_path("/moved.txt").unwrap().unwrap();
+        assert_eq!(moved.metadata.size, 10);
+        assert_eq!(moved.cache_path.as_ref(), Some(&cache));
+        assert_eq!(db.release_path("/moved.txt").unwrap(), 0);
+        if stop == ResizeStep::Opened {
+            assert_eq!(fs::read(cache).unwrap(), b"NEW!!extra");
+        } else {
+            assert_eq!(moved.state, FileState::Writing);
+            assert_eq!(fs::read(cache).unwrap(), b"NEW!!");
+        }
+    }
+}
+
+#[test]
+fn path_truncate_survives_an_older_upload_and_preserves_pin() {
+    let (mut test, ino, cache) = offline_edit("resize-ack");
+    let db = Database::new(test.fs.db.path());
+    db.mark_pinned("file-readme").unwrap();
+    let old = db.get_by_path(PATH).unwrap().unwrap();
+    test.fs
+        .resize_path(ino, 5, |step| {
+            if step == ResizeStep::Opened {
+                assert!(db.begin_upload(&old)?);
+            }
+            if step == ResizeStep::Claimed || step == ResizeStep::Published {
+                assert!(matches!(
+                    fs::File::open(&cache)?.try_lock(),
+                    Err(fs::TryLockError::WouldBlock)
+                ));
+            }
+            Ok(())
+        })
+        .unwrap();
+    let mut ack = old.metadata;
+    ack.etag = "earlier-upload".into();
+    let current = db
+        .commit_uploaded("file-readme", PATH, &ack, &cache)
+        .unwrap();
+    assert_eq!(current.state, FileState::Dirty);
+    assert_eq!(current.metadata.size, 5);
+    assert!(current.effective_pinned());
+    assert!(!db.release_record(&current).unwrap());
+    assert_eq!(fs::read(&cache).unwrap(), b"NEW!!");
+}
+
+#[test]
+fn path_truncate_waits_for_an_open_writer_and_keeps_exclusions_local() {
+    for excluded in [false, true] {
+        let (mut test, ino, cache) = offline_edit(&format!("resize-writer-{excluded}"));
+        if excluded {
+            test.fs.db = test.fs.db.clone().with_name_exclusions(
+                twodrive_core::NameExclusions::new(vec!["README-cloud".into()]).unwrap(),
+            );
+        }
+        let row = test.fs.record_for_ino(ino).unwrap();
+        let (_, fh, _) = test.fs.create_overwrite_upload(row, false).unwrap();
+        test.fs.begin_handle_write(fh).unwrap();
+        test.fs.truncate_without_handle(ino, 5).unwrap();
+        let db = &test.fs.db;
+        assert_eq!(
+            db.get_by_path(PATH).unwrap().unwrap().state,
+            if excluded {
+                FileState::LocalOnly
+            } else {
+                FileState::Writing
+            }
+        );
+        assert!(!test.fs.upload_pool.sender.pending.lock().unwrap()["upload:file-readme"]);
+        test.fs.queue_upload_handle(fh).unwrap();
+        assert_eq!(
+            test.fs.db.get_by_path(PATH).unwrap().unwrap().state,
+            if excluded {
+                FileState::LocalOnly
+            } else {
+                FileState::Dirty
+            }
+        );
+        assert_eq!(
+            test.fs.upload_pool.sender.pending.lock().unwrap()["upload:file-readme"],
+            !excluded
+        );
+        assert_eq!(fs::read(cache).unwrap(), b"NEW!!");
+    }
+}
+
+#[test]
+fn path_truncate_cold_file_only_hydrates_for_nonzero_prefix() {
+    for size in [0, 5] {
+        let mut test = TestFs::new(&format!("resize-cold-{size}"));
+        let ino = test.fs.inodes.ino_for_path(PATH).unwrap();
+        // An explicit zero truncate must also work when no download is possible.
+        if size == 0 {
+            test.fs.backend.delete("file-readme").unwrap();
+        }
+        test.fs
+            .upload_pool
+            .sender
+            .pending
+            .lock()
+            .unwrap()
+            .insert("upload:file-readme".into(), false);
+        test.fs.truncate_without_handle(ino, size).unwrap();
+        let row = test.fs.db.get_by_path(PATH).unwrap().unwrap();
+        assert_eq!(row.state, FileState::Dirty);
+        assert_eq!(row.metadata.size, size);
+        assert_eq!(
+            fs::read(row.cache_path.unwrap()).unwrap(),
+            &b"Welco"[..size as usize]
+        );
+    }
+}

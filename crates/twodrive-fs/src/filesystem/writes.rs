@@ -1,6 +1,16 @@
 use super::*;
 #[cfg(test)]
 use crate::conflicts::preserve_conflict_copy;
+use std::os::unix::fs::MetadataExt;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ResizeStep {
+    Opened,
+    Claimed,
+    Resized,
+    Synced,
+    Published,
+}
 
 impl<B: CloudBackend> TwoDriveFs<B> {
     #[cfg(test)]
@@ -411,47 +421,92 @@ impl<B: CloudBackend> TwoDriveFs<B> {
     }
 
     pub(super) fn truncate_without_handle(&mut self, ino: u64, size: u64) -> anyhow::Result<()> {
-        let record = self
+        self.resize_path(ino, size, |_| Ok(()))
+    }
+
+    pub(super) fn resize_path(
+        &mut self,
+        ino: u64,
+        size: u64,
+        mut checkpoint: impl FnMut(ResizeStep) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let mut record = self
             .record_for_ino(ino)
-            .map(|record| self.refresh_record(&record))
             .ok_or_else(|| anyhow::anyhow!("truncate record does not exist"))?;
-        if record.metadata.is_dir {
-            anyhow::bail!("cannot truncate a directory");
-        }
+        anyhow::ensure!(!record.metadata.is_dir, "cannot truncate a directory");
         fs::create_dir_all(&self.cache_dir)?;
+        let fresh = size == 0 && record.cache_path.is_none();
         let cache_path = if size == 0 {
-            record.cache_path.clone().unwrap_or_else(|| {
-                self.cache_dir
-                    .join(sanitize_cache_name(&record.metadata.remote_id))
-            })
+            record
+                .cache_path
+                .clone()
+                .unwrap_or_else(|| self.cache_dir.join(format!("truncate-{}", unique_suffix())))
         } else {
-            self.ensure_cached(&record)?
+            let cache = self.ensure_cached(&record)?;
+            // Hydration may attach a cache. It must not silently substitute a
+            // different version, a replacement path or a different identity.
+            let current = self
+                .db
+                .get_by_remote_id(&record.metadata.remote_id)?
+                .ok_or_else(|| anyhow::anyhow!("truncate target disappeared"))?;
+            anyhow::ensure!(
+                current.metadata == record.metadata
+                    && current.cloud_remote_id == record.cloud_remote_id
+                    && current.cache_path.as_ref() == Some(&cache)
+                    && record.cache_path.as_ref().is_none_or(|old| old == &cache),
+                "truncate target changed during hydration"
+            );
+            record = current;
+            cache
         };
+        // Never recreate a released non-empty cache as a zero-filled prefix.
         let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
+            .create_new(fresh)
             .read(true)
             .write(true)
             .open(&cache_path)?;
-        file.set_len(size)?;
-        file.sync_all()?;
-        self.db
-            .mark_cached(&record.metadata.remote_id, &cache_path)?;
-        if self.db.excludes_file_name(&record.metadata.name) {
-            self.db
-                .mark_state(&record.metadata.remote_id, FileState::LocalOnly)?;
+        checkpoint(ResizeStep::Opened)?;
+        file.lock_shared()?;
+        let check_identity = || -> anyhow::Result<()> {
+            let opened = file.metadata()?;
+            let current = fs::metadata(&cache_path)?;
+            anyhow::ensure!(
+                (opened.dev(), opened.ino()) == (current.dev(), current.ino()),
+                "truncate cache was replaced"
+            );
+            Ok(())
+        };
+        check_identity()?;
+        // Coordinate only local publication with a returning upload. In
+        // particular, an older acknowledgement can change the claimed ETag.
+        let _guard = crate::recovery::upload_commit_lock()
+            .lock()
+            .map_err(|_| anyhow::anyhow!("upload commit lock is poisoned"))?;
+        if !self.db.begin_path_resize(&record, &cache_path, size)? {
+            if fresh {
+                let _ = fs::remove_file(&cache_path);
+            }
+            anyhow::bail!("truncate target changed before the write");
         }
+        checkpoint(ResizeStep::Claimed)?;
+        file.set_len(size)?;
+        checkpoint(ResizeStep::Resized)?;
+        file.sync_all()?;
+        checkpoint(ResizeStep::Synced)?;
+        check_identity()?;
+        let writer_open = self.write_handles.values().any(|handle| {
+            handle.record_remote_id == record.metadata.remote_id
+                && handle.cache_path == cache_path
+                && handle.changed
+                && !handle.uploaded
+                && !handle.unlinked
+        });
         self.db
-            .mark_dirty_with_size(&record.metadata.remote_id, size)?;
+            .finish_path_resize(&record, &cache_path, size, writer_open)?;
+        checkpoint(ResizeStep::Published)?;
         self.inodes.replace_size(ino, size);
-        if !self.db.excludes_upload(
-            &self
-                .db
-                .get_by_remote_id(&record.metadata.remote_id)?
-                .unwrap(),
-        ) {
-            self.upload_pool
-                .enqueue(record.metadata.remote_id.clone())?;
+        if !writer_open && !self.db.excludes_upload(&record) {
+            self.upload_pool.enqueue(record.metadata.remote_id)?;
         }
         Ok(())
     }
