@@ -1,3 +1,9 @@
+twodrive (0.2.31-1) unstable; urgency=high
+
+  * Protect unuploaded data from eviction during FUSE path truncation.
+
+ -- Bai Lujia <198035981+LumiaBlack51@users.noreply.github.com>  Sat, 12 Dec 2026 23:25:58 +0800
+
 twodrive (0.2.30-1) unstable; urgency=medium
 
   * Coalesce temporary PowerPoint saves and closed large Office packages.

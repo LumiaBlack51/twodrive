@@ -3,6 +3,16 @@ use super::*;
 use crate::conflicts::preserve_conflict_copy;
 use std::os::unix::fs::FileExt;
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ResizeStep {
+    Opened,
+    Claimed,
+    Resized,
+    BeforeCommit,
+    Committed,
+}
+
 impl<B: CloudBackend> TwoDriveFs<B> {
     #[cfg(test)]
     pub(super) fn create_upload(
@@ -488,53 +498,143 @@ impl<B: CloudBackend> TwoDriveFs<B> {
     }
 
     pub(super) fn truncate_without_handle(&mut self, ino: u64, size: u64) -> anyhow::Result<()> {
-        let record = self
+        self.resize_path(
+            ino,
+            size,
+            #[cfg(test)]
+            |_| Ok(()),
+        )
+    }
+
+    pub(super) fn resize_path(
+        &mut self,
+        ino: u64,
+        size: u64,
+        #[cfg(test)] mut step: impl FnMut(ResizeStep) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let original = self
             .record_for_ino(ino)
-            .map(|record| self.refresh_record(&record))
             .ok_or_else(|| anyhow::anyhow!("truncate record does not exist"))?;
-        if record.metadata.is_dir {
-            anyhow::bail!("cannot truncate a directory");
-        }
-        fs::create_dir_all(&self.cache_dir)?;
-        let cache_path = if size == 0 {
-            record.cache_path.clone().unwrap_or_else(|| {
-                self.cache_dir
-                    .join(sanitize_cache_name(&record.metadata.remote_id))
-            })
+        anyhow::ensure!(!original.metadata.is_dir, "cannot truncate a directory");
+        let fresh = size == 0 && original.cache_path.is_none();
+        let cache_path = if size != 0 {
+            self.ensure_cached(&original)?
+        } else if let Some(cache) = &original.cache_path {
+            cache.clone()
         } else {
-            self.ensure_cached(&record)?
+            fs::create_dir_all(&self.cache_dir)?;
+            self.cache_dir.join(format!("resize-{}", unique_suffix()))
         };
+        // Never recreate a released or replaced cache as an empty file.
         let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
+            .create_new(fresh)
             .read(true)
             .write(true)
             .open(&cache_path)?;
+        #[cfg(test)]
+        step(ResizeStep::Opened)?;
+        file.lock_shared()?;
         let gate = crate::snapshot::CacheGate::acquire(&cache_path)?;
+        let check_file = || -> anyhow::Result<()> {
+            let opened = file.metadata()?;
+            let current = fs::symlink_metadata(&cache_path)?;
+            anyhow::ensure!(
+                (opened.dev(), opened.ino()) == (current.dev(), current.ino()),
+                "truncate cache was replaced"
+            );
+            Ok(())
+        };
+        check_file()?;
+        // Hydration may legitimately change the cache binding and state, but
+        // may not silently switch the requested path or content version.
+        let record = self
+            .db
+            .get_by_remote_id(&original.metadata.remote_id)?
+            .ok_or_else(|| anyhow::anyhow!("truncate target disappeared"))?;
+        anyhow::ensure!(
+            record.metadata.path == original.metadata.path
+                && record.cloud_remote_id == original.cloud_remote_id
+                && record.metadata.etag == original.metadata.etag
+                && record.metadata.size == original.metadata.size
+                && record.metadata.modified_unix == original.metadata.modified_unix
+                && original
+                    .cache_path
+                    .as_ref()
+                    .is_none_or(|old| old == &cache_path)
+                && (record.cache_path.as_ref() == Some(&cache_path)
+                    || (fresh && record.cache_path.is_none())),
+            "truncate target changed during hydration"
+        );
         gate.preserve(&cache_path, size, u64::MAX)?;
-        if let Some(mut o) = crate::office::Office::open(&cache_path)? {
-            o.truncate(size)?;
-        } else {
-            file.set_len(size)?;
+        if fresh {
+            fs::File::open(&self.cache_dir)?.sync_all()?;
         }
-        file.sync_all()?;
-        self.db
-            .mark_cached(&record.metadata.remote_id, &cache_path)?;
-        if self.db.excludes_file_name(&record.metadata.name) {
-            self.db
-                .mark_state(&record.metadata.remote_id, FileState::LocalOnly)?;
+        let mut office = crate::office::Office::open(&cache_path)?;
+        let before = crate::office::handle_size(&cache_path, &file, office.as_ref())?;
+        let claim = match self.db.claim_path_resize(&record, &cache_path, size) {
+            Ok(claim) => claim,
+            Err(err) => {
+                if fresh && check_file().is_ok() {
+                    drop(file);
+                    let _ = self.db.remove_unreferenced_cache(&cache_path);
+                }
+                return Err(err);
+            }
+        };
+        let mut resized = false;
+        let result = (|| -> anyhow::Result<()> {
+            #[cfg(test)]
+            step(ResizeStep::Claimed)?;
+            if let Some(o) = &mut office {
+                o.truncate(size)?;
+            } else {
+                file.set_len(size)?;
+            }
+            resized = true;
+            #[cfg(test)]
+            step(ResizeStep::Resized)?;
+            if let Some(o) = &office {
+                o.sync()?;
+            }
+            file.sync_all()?;
+            #[cfg(test)]
+            step(ResizeStep::BeforeCommit)?;
+            Ok(())
+        })();
+        check_file()?;
+        if let Err(err) = &result {
+            let current = crate::office::handle_size(&cache_path, &file, office.as_ref())?;
+            if !resized && current == before {
+                claim.restore()?;
+                if fresh {
+                    drop(file);
+                    let _ = self.db.remove_unreferenced_cache(&cache_path);
+                }
+                return result;
+            }
+            // set_len and the Office transaction are atomic. A failed sync
+            // still leaves the new length visible. Keep it recoverable by the
+            // live dirty sweep, without reporting success to the application.
+            anyhow::ensure!(
+                current == size,
+                "unexpected cache length after resize failure: {err}"
+            );
         }
-        self.db
-            .mark_closed_write(&record.metadata.remote_id, &record.metadata.path, size)?;
+        let writer_open = self.write_handles.values().any(|h| {
+            h.record_remote_id == record.metadata.remote_id
+                && h.cache_path == cache_path
+                && h.changed
+                && !h.unlinked
+                && !h.uploaded
+        });
+        claim.finish(writer_open)?;
         self.inodes.replace_size(ino, size);
-        if !self.db.excludes_upload(
-            &self
-                .db
-                .get_by_remote_id(&record.metadata.remote_id)?
-                .unwrap(),
-        ) {
-            self.upload_pool
-                .enqueue(record.metadata.remote_id.clone())?;
+        result?;
+        #[cfg(test)]
+        step(ResizeStep::Committed)?;
+        if !writer_open && !self.db.excludes_upload(&record) {
+            self.upload_pool.enqueue(record.metadata.remote_id)?;
         }
         Ok(())
     }

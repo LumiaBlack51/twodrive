@@ -16,6 +16,8 @@ mod periodic;
 pub use periodic::OpenWriteClock;
 mod pins;
 mod queries;
+mod resize;
+pub use resize::PathResize;
 mod schema;
 
 #[derive(Debug, Clone)]
