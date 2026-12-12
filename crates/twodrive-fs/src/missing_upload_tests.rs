@@ -234,6 +234,25 @@ impl Drop for Test {
 }
 
 #[test]
+fn cancelled_delta_keeps_the_old_cursor_and_does_not_apply_a_partial_batch() {
+    let test = Test::new("cancel-delta");
+    test.backend.delete(CLOUD).unwrap();
+    test.db.mark_cached(LOCAL, &test.cache).unwrap();
+    test.db.set_delta_link("previous").unwrap();
+    let mut checks = 0;
+    let result = crate::metadata::sync_delta_checked(&test.db, &test.backend, &mut || {
+        checks += 1;
+        anyhow::ensure!(checks == 1, "delta_cancelled");
+        Ok(())
+    });
+    assert_eq!(result.unwrap_err().to_string(), "delta_cancelled");
+    let reopened = Database::new(test.db.path());
+    assert_eq!(reopened.delta_link().unwrap().as_deref(), Some("previous"));
+    assert_eq!(reopened.all_records().unwrap().len(), 1);
+    assert!(reopened.get_by_remote_id(LOCAL).unwrap().is_some());
+}
+
+#[test]
 fn delta_delete_cannot_detach_a_newly_closed_write() {
     let test = Test::new("delta-close-race");
     test.backend.delete(CLOUD).unwrap();
@@ -241,7 +260,7 @@ fn delta_delete_cannot_detach_a_newly_closed_write() {
     test.db.mark_cached(LOCAL, &test.cache).unwrap();
     let writer = Database::new(test.db.path());
     let baseline = writer.get_by_remote_id(LOCAL).unwrap().unwrap();
-    crate::metadata::sync_delta_inner(&test.db, &test.backend, || {
+    crate::metadata::sync_delta_inner(&test.db, &test.backend, &mut || Ok(()), || {
         assert!(writer.begin_cached_write(&baseline)?);
         std::fs::write(&test.cache, EDIT)?;
         std::fs::OpenOptions::new()
@@ -272,7 +291,7 @@ fn delta_delete_rechecks_open_writes_moves_rebinds_and_upload_claims() {
         test.db.mark_cached(LOCAL, &test.cache).unwrap();
         let other = Database::new(test.db.path());
         let before = other.get_by_remote_id(LOCAL).unwrap().unwrap();
-        crate::metadata::sync_delta_inner(&test.db, &test.backend, || {
+        crate::metadata::sync_delta_inner(&test.db, &test.backend, &mut || Ok(()), || {
             match change {
                 "open" => assert!(other.begin_cached_write(&before)?),
                 "move" => other.move_subtree_and_queue(LOCAL, "/moved.txt")?,
