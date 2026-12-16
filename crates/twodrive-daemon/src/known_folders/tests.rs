@@ -114,6 +114,16 @@ pub(super) fn test_paths(name: &str) -> (PathBuf, AppPaths) {
     (root, paths)
 }
 
+// Exercise exclusions relative to the synthetic source, even with a hidden TMPDIR.
+fn source_config(source: &Path, remote: &str) -> Config {
+    let mut config = Config::default();
+    config.known_folders.folders = vec![twodrive_core::KnownFolderConfig {
+        local: source.to_str().unwrap().to_owned(),
+        remote: remote.to_owned(),
+    }];
+    config
+}
+
 #[test]
 fn restart_retries_changed_backup_without_caching_or_propagating_deletion() {
     let (root, paths) = test_paths("retry-changed-backup");
@@ -123,6 +133,7 @@ fn restart_retries_changed_backup_without_caching_or_propagating_deletion() {
     let backend = twodrive_backend::MockBackend::new();
     let source = root.join("source");
     fs::create_dir_all(&source).unwrap();
+    let config = source_config(&source, "/Pictures");
     let file = source.join("photo.bin");
     fs::write(&file, b"old").unwrap();
     let mut state = KnownFolderState::default();
@@ -136,7 +147,7 @@ fn restart_retries_changed_backup_without_caching_or_propagating_deletion() {
     state.save(&paths.data_dir).unwrap();
     fs::write(&file, b"new content after interruption").unwrap();
     let mut state = KnownFolderState::load(&paths.data_dir).unwrap();
-    retry_known_folder_uploads(&paths, &backend, &db, &Config::default(), &mut state).unwrap();
+    retry_known_folder_uploads(&paths, &backend, &db, &config, &mut state).unwrap();
     assert!(state.pending.is_empty());
     let record = db.get_by_path("/Pictures/photo.bin").unwrap().unwrap();
     assert_eq!(
@@ -152,7 +163,7 @@ fn restart_retries_changed_backup_without_caching_or_propagating_deletion() {
         &paths,
         &backend,
         &db,
-        &Config::default(),
+        &config,
         &KnownFolderRoot {
             local: source,
             remote: "/Pictures".into(),
@@ -305,10 +316,10 @@ fn known_folder_small_files_upload_concurrently() {
     let db = Database::new(paths.db_path.clone());
     db.init().unwrap();
     let backend = DelayedBackend::new();
-    let mut config = Config::default();
+    let source_dir = root.join(".source");
+    let mut config = source_config(&source_dir, "/Parallel");
     config.power.ac_upload_concurrency = 4;
     let mut state = KnownFolderState::default();
-    let source_dir = root.join("source");
     fs::create_dir_all(&source_dir).unwrap();
     let mut jobs = Vec::new();
     for index in 0..4 {
@@ -342,9 +353,9 @@ fn completed_known_folder_job_is_persisted_while_slower_job_runs() {
     paths.ensure().unwrap();
     let db = Database::new(paths.db_path.clone());
     db.init().unwrap();
-    let mut config = Config::default();
-    config.power.ac_upload_concurrency = 2;
     let source_dir = root.join("source");
+    let mut config = source_config(&source_dir, "/Parallel");
+    config.power.ac_upload_concurrency = 2;
     fs::create_dir_all(&source_dir).unwrap();
     let fast_path = source_dir.join("fast.txt");
     let slow_path = source_dir.join("slow.txt");
@@ -615,7 +626,7 @@ fn rate_limited_uploads_survive_restart_and_retry_latest_source() {
     let db = Database::new(paths.db_path.clone());
     db.init().unwrap();
     let backend = MockBackend::new();
-    let mut config = Config::default();
+    let mut config = source_config(&root, "/Downloads/project");
     config.known_folders.max_project_uploads_per_window = 2;
     let mut state = KnownFolderState::default();
     config.known_folders.upload_rate_roots = vec![root.to_string_lossy().into_owned()];
