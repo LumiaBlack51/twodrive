@@ -14,6 +14,16 @@ A valid short range resumes at the next byte. TwoDrive checks the range and its 
 
 The Linux mount and CLI check OneDrive delta pages before applying the batch. A repeated page, invalid continuation, missing final cursor or exceeded limit stops the refresh and keeps the previous cursor. One pass accepts up to 100,000 pages and 2,000,000 items including deletion notices, with at most 16 MiB of response data per page and 2 GiB in total. These limits apply to metadata responses only. The next refresh retries from the previous cursor. If errors persist, report the error code without copying continuation links. On unmount the client checks for cancellation between pages and during retry delays. An HTTP request already in progress can still wait for its timeout.
 
+## TwoDrive Share
+
+In GNOME Files, right-click **one file or folder** inside `~/TwoDrive/OneDrive` and select **TwoDrive Share**. Open the item directly through the default mount. The mount root, shortcuts outside the mount and multiple selections are excluded. Wait for pending edits and moves to sync. Opening the window reads cloud metadata and visible permissions without downloading the item or granting access.
+
+1. Choose who can access the item and select **Can view** (default) or **Can edit**. **Anyone with the link** allows unsigned access, including after forwarding. Work and school accounts also offer organization links. Your administrator may restrict sharing. Sharing a folder can expose its contents, including files added later.
+2. Optionally enter an expiration date (end of that day in local time) or a password (personal OneDrive only). Confirm the details to create or reuse a matching link and copy it to the clipboard. When returned settings cannot be verified, TwoDrive leaves the clipboard unchanged. Check **Manage access** before trying again. A reused link cannot prove a new password took effect.
+3. For **Direct access**, enter one email address. Confirmation grants access without sending email and copies the item's ordinary web address. Send it to the recipient yourself. They must sign in. Existing permissions remain in effect.
+
+**Manage access** lists the permissions OneDrive exposes to you. Copy a valid link, change the role on a supported anonymous link or individual grant, or confirm revocation. Organization and specific-people links cannot be edited in place. To replace a link, review the other grants, revoke the old link if appropriate, then create another. A new view link does not disable older edit links. Owner and explicitly inherited permissions are protected. Some work accounts omit inheritance details and the server may reject changes. Refresh after an interrupted request, since closing the window cannot undo a request already sent. Keep clipboard history private.
+
 ## Keep or release content
 
 Cloud deletion can remain pending after a path disappears locally. `twodrive status`

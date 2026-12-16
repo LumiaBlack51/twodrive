@@ -10,6 +10,7 @@ use commands::{init_mock, logout, mount, pin, prune_cache, release, sync, unpin}
 mod arguments;
 mod known_folders;
 mod periodic_upload;
+mod sharing;
 use arguments::required_path;
 
 fn main() -> anyhow::Result<()> {
@@ -23,6 +24,7 @@ fn main() -> anyhow::Result<()> {
     match command.as_str() {
         "login" => GraphBackend::login(&paths),
         "logout" => logout(&paths),
+        "share" if args.is_empty() => sharing::run(&paths),
         "status" => print_status(&paths),
         "known-folders" => known_folders::command(&paths, &args),
         "periodic-upload" => periodic_upload::command(&paths, &args),

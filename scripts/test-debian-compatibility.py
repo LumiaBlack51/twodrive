@@ -40,6 +40,10 @@ def main():
                 # The released settings controls intentionally changed. Check the
                 # exact repository script while still requiring the old executable mode.
                 expected = (expected[0], Path(__file__).with_name('twodrive-settings').read_bytes())
+            if name == 'usr/share/nautilus-python/extensions/twodrive_nautilus.py':
+                # TwoDrive Share is shipped in the Nautilus extension.
+                extension = Path(__file__).resolve().parents[1] / 'packaging/nautilus/twodrive_nautilus.py'
+                expected = (expected[0], extension.read_bytes())
             expected, actual = normalized(expected), normalized(actual)
         assert actual == expected, f'changed runtime integration: {name}'
         compared += 1

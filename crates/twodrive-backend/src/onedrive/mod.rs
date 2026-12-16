@@ -24,6 +24,7 @@ mod http;
 mod model;
 mod paths;
 pub mod readonly;
+pub mod sharing;
 mod upload;
 
 #[derive(Debug)]

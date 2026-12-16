@@ -629,6 +629,330 @@ def run_action(action, paths, file_infos):
     run_next(0)
 
 
+def share_request(path, target, command, callback):
+    # Never reuse run_local_async: its combined output may be logged. Even
+    # passwords and email addresses go through stdin, never command arguments.
+    flags = Gio.SubprocessFlags
+    message = {"mount": mount_dir(), "request": {
+        "path": path, "target": target, "command": command,
+    }}
+    try:
+        process = Gio.Subprocess.new(
+            [twodrive_bin(), "share"],
+            flags.STDIN_PIPE | flags.STDOUT_PIPE | flags.STDERR_SILENCE,
+        )
+    except Exception:
+        callback({"error": "share_failed"})
+        return
+
+    def timeout():
+        nonlocal timer
+        timer = 0
+        process.force_exit()
+        return False
+
+    timer = GLib.timeout_add_seconds(120, timeout)
+
+    def finished(source, result):
+        if timer:
+            GLib.source_remove(timer)
+        try:
+            _, output, _ = source.communicate_utf8_finish(result)
+            reply = json.loads(output)
+            if not timer or not source.get_successful() or not isinstance(reply, dict):
+                raise ValueError
+        except Exception:
+            reply = {"error": "share_failed"}
+        callback(reply)
+
+    process.communicate_utf8_async(json.dumps(message), None, finished)
+
+
+def share_text(en, zh):
+    return zh if GLib.get_language_names()[0].startswith("zh") else en
+
+
+def share_error(code):
+    tr = share_text
+    messages = {
+        "link_mismatch": tr("OneDrive returned different or unverified link settings. Nothing copied. Refresh and review access.",
+                            "OneDrive 返回的链接设置不同或无法核实。未复制，请刷新并核对已有权限。"),
+        "not_synced": tr("Wait for this item to sync before sharing.", "请等此项目同步完成后再分享。"),
+        "not_mounted": tr("Mount your OneDrive first.", "请先挂载 OneDrive。"),
+        "selection_changed": tr("The item or its permissions changed. Reopen TwoDrive Share.",
+                                "项目或权限已变更，请重新打开 TwoDrive Share。"),
+        "item_not_found": tr("Item not found. Sync and reopen TwoDrive Share.", "未找到项目，请同步后重新打开分享。"),
+        "permission_denied": tr("OneDrive denied access. Check your permissions or organization policy.",
+                                "OneDrive 拒绝了请求，请检查你的权限或组织策略。"),
+        "unsupported_share": tr("This account or link does not support those settings.", "此账户或链接不支持所选设置。"),
+        "reauthentication_required": tr("Sign in to TwoDrive again.", "请重新登录 TwoDrive。"),
+        "rate_limited_retry_later": tr("OneDrive is busy. Try again later.", "OneDrive 繁忙，请稍后重试。"),
+        "invalid_email": tr("Enter one email address.", "请输入一个邮箱地址。"),
+        "invalid_expiration": tr("Choose a future date.", "请选择未来的日期。"),
+        "too_many_permissions": tr("Manage this large permission list in OneDrive.", "权限条目过多，请在 OneDrive 中管理。"),
+    }
+    return messages.get(code, tr("Could not verify the result. Refresh permissions before retrying.",
+                                 "无法确认结果，请刷新权限后再试。"))
+
+
+class ShareWindow:
+    """One independent, non-blocking GTK 4 window per selection."""
+
+    def __init__(self, path):
+        gi.require_version("Gtk", "4.0")
+        from gi.repository import Gtk
+        self.Gtk = Gtk
+        self.path, self.target = path, None
+        self.busy = self.closed = False
+        tr = share_text
+        self.names = {
+            "anonymous": tr("Anyone with the link", "任何持有链接的人"),
+            "organization": tr("People in your organization", "组织内持有链接的人"),
+            "users": tr("Specific people", "指定人员"),
+            "direct": tr("Direct access", "直接授权"),
+            "existingAccess": tr("People with access", "已有访问权限的人"),
+        }
+        self.roles = {"read": tr("Can view", "仅查看"), "write": tr("Can edit", "可编辑"),
+                      "owner": tr("Owner", "所有者")}
+        self.window = Gtk.Window(title="TwoDrive Share", default_width=460)
+        self.window.connect("close-request", self.close)
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12,
+                       margin_top=18, margin_bottom=18, margin_start=20, margin_end=20)
+        self.window.set_child(root)
+        title = self.label(os.path.basename(path))
+        title.add_css_class("title-3")
+        root.append(title)
+        root.append(self.label("OneDrive  ·  " + path))
+        self.form = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=9, sensitive=False)
+        root.append(self.form)
+        self.scope = Gtk.ComboBoxText()
+        self.role = Gtk.ComboBoxText()
+        for key in ("read", "write"):
+            self.role.append(key, self.roles[key])
+        self.role.set_active(0)
+        for name, field in [(tr("Who can access", "谁能访问"), self.scope),
+                            (tr("Permission", "链接权限"), self.role)]:
+            row = Gtk.Box(spacing=10)
+            row.append(self.label(name))
+            row.append(field)
+            self.form.append(row)
+        self.email = Gtk.Entry(placeholder_text=tr("One email address", "一个邮箱地址"))
+        self.password = Gtk.PasswordEntry(placeholder_text=tr("Link password (optional)", "链接密码（可选）"),
+                                          show_peek_icon=True)
+        self.expires = Gtk.Entry(placeholder_text=tr("Expiry (optional) · YYYY-MM-DD", "到期日（可选）· YYYY-MM-DD"))
+        self.hint = self.label("")
+        self.hint.add_css_class("dim-label")
+        self.create = self.button("", self.submit)
+        self.create.add_css_class("suggested-action")
+        for widget in [self.email, self.password, self.expires, self.hint, self.create]:
+            self.form.append(widget)
+        self.scope.connect("changed", self.selection)
+        self.form.set_visible(False)
+        self.status = self.label("")
+        root.append(self.status)
+        header = Gtk.Box(spacing=10)
+        heading = self.label(tr("Manage access", "管理已有分享"))
+        heading.add_css_class("heading")
+        header.append(heading)
+        self.refresh = self.button(tr("Refresh", "刷新"), self.load)
+        header.append(self.refresh)
+        root.append(header)
+        self.rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        scroll = Gtk.ScrolledWindow(min_content_height=100, max_content_height=230,
+                                    propagate_natural_height=True, vexpand=True)
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_child(self.rows)
+        root.append(scroll)
+        self.window.present()
+        self.load()
+
+    def label(self, text):
+        from gi.repository import Pango
+        return self.Gtk.Label(label=text, xalign=0, hexpand=True, wrap=True,
+                              wrap_mode=Pango.WrapMode.WORD_CHAR, max_width_chars=48)
+
+    def button(self, text, action):
+        button = self.Gtk.Button(label=text)
+        button.connect("clicked", lambda _button: action())
+        return button
+
+    def close(self, *_args):
+        self.closed = True
+        self.password.set_text("")
+        return False
+
+    def selection(self, *_args):
+        tr = share_text
+        scope = self.scope.get_active_id()
+        direct = scope == "direct"
+        self.email.set_visible(direct)
+        self.expires.set_visible(not direct)
+        self.password.set_visible(not direct and self.personal)
+        self.create.set_label(tr("Grant access and copy address", "授权并复制文件地址") if direct else
+                              tr("Create or reuse link and copy", "创建或复用链接并复制"))
+        self.hint.set_text({
+            "direct": tr("Sign-in required. No email will be sent. Other access stays in place.",
+                         "对方需要登录。不会发送邮件，也不会取消其他人的权限。"),
+            "organization": tr("Requires an organization sign-in.", "接收者需要登录本组织账户。"),
+            "anonymous": tr("Anyone with this link can access the item without signing in.",
+                            "任何拿到链接的人都无须登录即可访问。"),
+        }[scope])
+
+    def confirm(self, title, detail, command):
+        Gtk = self.Gtk
+        dialog = Gtk.MessageDialog(transient_for=self.window, modal=True,
+                                   destroy_with_parent=True, text=title, secondary_text=detail)
+        dialog.add_button(share_text("Cancel", "取消"), Gtk.ResponseType.CANCEL)
+        dialog.add_button(share_text("Confirm", "确认"), Gtk.ResponseType.OK)
+        dialog.set_default_response(Gtk.ResponseType.CANCEL)
+
+        def respond(prompt, response):
+            prompt.destroy()
+            if response == Gtk.ResponseType.OK and not self.closed:
+                self.send(command)
+
+        dialog.connect("response", respond)
+        dialog.present()
+
+    def submit(self):
+        from datetime import date, datetime, time as day_time, timezone
+        tr = share_text
+        scope, role = self.scope.get_active_id(), self.role.get_active_id()
+        if scope == "direct":
+            address = self.email.get_text().strip()
+            if not address or "@" not in address:
+                self.status.set_text(share_error("invalid_email"))
+                return
+            command = {"action": "grant", "role": role, "email": address}
+            who = address
+        else:
+            command = {"action": "create", "scope": scope, "role": role}
+            who = self.names[scope]
+            if self.personal and self.password.get_text():
+                command["password"] = self.password.get_text()
+            expiry = self.expires.get_text().strip()
+            if expiry:
+                try:
+                    end = datetime.combine(date.fromisoformat(expiry), day_time(23, 59, 59))
+                    command["expires"] = end.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                except (ValueError, OverflowError, OSError):
+                    self.status.set_text(share_error("invalid_expiration"))
+                    return
+        details = [self.path, f"{who} · {self.roles[role]}", self.hint.get_text()]
+        if "expires" in command:
+            details.append(tr("Expires at end of day (local time) ", "本地时间当天结束时到期 ") + expiry)
+        if "password" in command:
+            details.append(tr("Password required", "需要密码"))
+        self.confirm(tr("Share this item?", "确认分享此项目？"), "\n".join(details), command)
+
+    def add_permission(self, p):
+        tr = share_text
+        row = self.Gtk.Box(orientation=self.Gtk.Orientation.VERTICAL, spacing=5)
+        name = self.names.get(p["scope"], tr("Other access", "其他权限"))
+        if p["scope"] == "direct" and p["recipient"]:
+            name = p["recipient"]
+        elif p.get("people"):
+            name += " · " + p["people"]
+        details = [name, self.roles.get(p["role"], tr("Other role", "其他角色"))]
+        if p["inherited"]:
+            details.append(tr("Inherited", "继承权限"))
+        if p["password"]:
+            details.append(tr("Password protected", "有密码"))
+        if p["expires"]:
+            details.append((tr("Expired ", "已过期 ") if p["expired"] else
+                            tr("Expires ", "到期 ")) + p["expires"])
+        summary = " · ".join(details)
+        row.append(self.label(summary))
+        controls = self.Gtk.Box(spacing=6)
+        key = p["key"]
+        if p["copy"]:
+            controls.append(self.button(tr("Copy link", "复制链接"),
+                                        lambda: self.send({"action": "copy", "key": key})))
+        if p["change"]:
+            new = "read" if p["role"] == "write" else "write"
+            action = tr("Set to ", "改为") + self.roles[new]
+            controls.append(self.button(action, lambda: self.confirm(
+                action + "?", self.path + "\n" + summary, {"action": "change", "key": key, "role": new})))
+        if p["revoke"]:
+            revoke = self.button(tr("Revoke", "撤销"), lambda: self.confirm(
+                tr("Revoke this permission?", "撤销这项权限？"),
+                self.path + "\n" + summary + "\n" + tr("Other permissions are unaffected.", "不影响其他权限。"),
+                {"action": "revoke", "key": key}))
+            revoke.add_css_class("destructive-action")
+            controls.append(revoke)
+        if controls.get_first_child():
+            row.append(controls)
+        self.rows.append(self.Gtk.Separator())
+        self.rows.append(row)
+
+    def show_list(self, reply):
+        if self.target is None:
+            self.target = reply["target"]
+            self.personal = reply["personal"]
+            scopes = ["anonymous", "direct"] if self.personal else ["organization", "direct", "anonymous"]
+            for key in scopes:
+                self.scope.append(key, self.names[key])
+            self.scope.set_active(0)
+            self.form.set_visible(True)
+        while self.rows.get_first_child():
+            self.rows.remove(self.rows.get_first_child())
+        for permission in reply["permissions"]:
+            self.add_permission(permission)
+        if not reply["permissions"]:
+            self.rows.append(self.label(share_text("No visible permissions.", "没有可见的分享权限。")))
+
+    def load(self, notice=""):
+        self.send({"action": "list"}, notice)
+
+    def send(self, command, notice=""):
+        if self.busy or self.closed:
+            return
+        self.busy = True
+        action = command["action"]
+        tr = share_text
+        self.status.set_text(notice or tr("Contacting OneDrive…", "正在连接 OneDrive…"))
+        for widget in (self.form, self.refresh, self.rows):
+            widget.set_sensitive(False)
+
+        def complete(reply):
+            if self.closed:
+                return
+            self.busy = False
+            for widget in (self.form, self.refresh, self.rows):
+                widget.set_sensitive(True)
+            if "error" in reply:
+                self.status.set_text((notice + " " if notice else "") + share_error(reply["error"]))
+                if action == "list" or reply["error"] in ("check_permissions", "link_mismatch", "selection_changed", "share_failed"):
+                    self.form.set_sensitive(False)
+                    self.rows.set_sensitive(False)
+                return
+            if action == "list":
+                self.show_list(reply)
+                self.status.set_text(notice)
+                return
+            if action in ("create", "copy", "grant"):
+                try:
+                    self.window.get_clipboard().set(reply["url"])
+                    message = tr("Link copied.", "链接已复制。")
+                    if reply.get("granted"):
+                        message = tr("Access granted. Item address copied.", "已授权并复制项目地址。")
+                    elif reply.get("reused"):
+                        message = tr("Existing link copied.", "已有链接已复制。")
+                    if reply.get("password"):
+                        message += tr(" Password required.", " 需要密码。")
+                except Exception:
+                    message = tr("Copy failed. Check access before retrying.", "复制失败，请先核对权限。")
+            else:
+                message = tr("Permission revoked.", "已撤销权限。") if action == "revoke" else tr("Permission updated.", "已更新权限。")
+            if action == "copy":
+                self.status.set_text(message)
+            else:
+                self.password.set_text("")
+                self.load(message)
+
+        share_request(self.path, self.target, command, complete)
+
+
 class TwoDriveExtension(GObject.GObject, Nautilus.MenuProvider, Nautilus.InfoProvider):
     # Use the synchronous provider entry point. nautilus-python 4.0 passes
     # *handle to update_file_info_full but never assigns a unique operation
@@ -660,6 +984,15 @@ class TwoDriveExtension(GObject.GObject, Nautilus.MenuProvider, Nautilus.InfoPro
         file_infos = [file_info for _path, file_info in selected]
         count = len(paths)
 
+        # Do not act on partial selections, mount roots or cached shortcut
+        # resolutions. No filesystem or Graph probes on the menu path.
+        if (len(files) == 1 and count == 1 and paths[0] != "/" and local_paths
+                and os.path.abspath(local_paths[0]) == mount_dir() + paths[0]):
+            item = Nautilus.MenuItem(name="TwoDriveShare", label="TwoDrive Share",
+                                     tip="Copy a OneDrive link or manage access")
+            item.connect("activate", self.share, paths[0])
+            items.append(item)
+
         actions = [
             ("TwoDriveRelease", "Release space", "release"),
             ("TwoDrivePin", "Always keep on this device", "pin"),
@@ -677,6 +1010,12 @@ class TwoDriveExtension(GObject.GObject, Nautilus.MenuProvider, Nautilus.InfoPro
             item.connect("activate", self.activate, action, paths, file_infos)
             items.append(item)
         return items
+
+    def share(self, _item, path):
+        try:
+            ShareWindow(path)
+        except Exception:
+            notify("TwoDrive Share", share_text("Could not open the sharing window.", "无法打开分享窗口。"))
 
     def copy_paths(self, _item, paths):
         try:

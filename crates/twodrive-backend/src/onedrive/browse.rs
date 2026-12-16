@@ -318,6 +318,10 @@ pub(super) mod tests {
             std::process::id(),
             super::super::auth::random_string(16)
         ));
+        backend_at(server, root)
+    }
+
+    pub(crate) fn backend_at(server: &Server, root: std::path::PathBuf) -> GraphBackend {
         let paths = AppPaths {
             config_dir: root.clone(),
             config_path: root.join("config.toml"),
