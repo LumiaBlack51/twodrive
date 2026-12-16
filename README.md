@@ -70,6 +70,8 @@ Keep selected content on your device, release its cache without deleting the clo
   <sub>Local availability, synchronization, and status controls in the native context menu.</sub>
 </p>
 
+Right-click one synced file or folder and choose [TwoDrive Share](doc/usage.md#twodrive-share) to copy a OneDrive link, choose who can edit, or revoke access. This works with online-only files.
+
 [Explore the desktop controls →](doc/usage.md#keep-or-release-content)
 
 ## Get started

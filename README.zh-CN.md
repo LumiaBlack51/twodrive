@@ -70,6 +70,8 @@ TwoDrive 是一个面向 **GNOME/Linux、使用 Rust 编写的实验性 OneDrive
   <sub>本地保留、同步与状态查看，直接从原生右键菜单操作。</sub>
 </p>
 
+右键单个已同步的文件或文件夹，选择 [TwoDrive Share](doc/usage.zh-CN.md#twodrive-share) 即可复制 OneDrive 分享链接、设置编辑权限或撤销分享。仅云端文件也能分享。
+
 [查看完整桌面操作说明 →](doc/usage.zh-CN.md#固定与释放内容)
 
 ## 开始使用

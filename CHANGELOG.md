@@ -4,6 +4,10 @@
 
 User-facing highlights moved from the former README. Releases hold published assets and verification notes; [debian/changelog](debian/changelog) retains package history. These entries describe changes at release time, not fresh test results or a guarantee of current behavior.
 
+## 0.2.34 — Share OneDrive items from GNOME Files
+
+Choose **TwoDrive Share** on one synced file or folder to copy a link, grant access or manage existing permissions. Online-only items stay online-only. Review the audience and role before confirming. [Sharing guide](doc/usage.md#twodrive-share)
+
 ## 0.2.33 — Stop stalled downloads and sync requests
 
 A download stops on an empty response or a range at the wrong offset. A sync that encounters a repeated page keeps its previous cursor. Recovery now looks up queued deletions and folder children directly. A pin policy check skips updates to unchanged files.

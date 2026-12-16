@@ -405,6 +405,111 @@ class ActionSequenceTests(unittest.TestCase):
                     self.assertIn("No local cache was removed", notify.call_args.args[1])
 
 
+class ShareTests(unittest.TestCase):
+    @staticmethod
+    def items(*paths):
+        files = []
+        for path in paths:
+            location = types.SimpleNamespace(get_path=lambda path=path: path)
+            files.append(types.SimpleNamespace(get_location=lambda location=location: location))
+        return [item for item in EXTENSION.TwoDriveExtension().get_file_items(files)
+                if item.label == "TwoDrive Share"]
+
+    def test_single_selection_only_and_no_io_until_activation(self):
+        root = "/mount/OneDrive"
+        child = root + "/目录/a #1"
+        with patch.object(EXTENSION, "mount_dir", return_value=root), \
+             patch.object(EXTENSION, "ShareWindow") as window, \
+             patch.object(EXTENSION, "share_request") as share, \
+             patch.object(os, "readlink", side_effect=AssertionError("filesystem probe")), \
+             patch.dict(EXTENSION.PATH_CACHE, {"/shortcut": (EXTENSION.time.monotonic(), "/目录/a #1")}):
+            self.assertFalse(self.items(root))
+            self.assertFalse(self.items("/shortcut"))
+            self.assertFalse(self.items(child, root + "/b"))
+            self.assertFalse(self.items(child, "/outside"))
+            self.assertFalse(self.items("/outside"))
+            [item] = self.items(child)
+            window.assert_not_called()
+            share.assert_not_called()
+            item.callback()
+            window.assert_called_once_with("/目录/a #1")
+
+    def test_private_pipe_and_sanitized_failure(self):
+        from unittest.mock import Mock
+        flags = types.SimpleNamespace(STDIN_PIPE=1, STDOUT_PIPE=2, STDERR_SILENCE=4)
+        factory = Mock()
+        child = factory.new.return_value
+        replies = []
+        with patch.object(EXTENSION, "twodrive_bin", return_value="/bin/twodrive"), \
+             patch.object(EXTENSION.Gio, "SubprocessFlags", flags, create=True), \
+             patch.object(EXTENSION.Gio, "Subprocess", factory, create=True), \
+             patch.object(EXTENSION.GLib, "timeout_add_seconds", return_value=3, create=True), \
+             patch.object(EXTENSION.GLib, "source_remove", create=True), \
+             patch.object(EXTENSION, "log") as log:
+            EXTENSION.share_request("/private", "identity", {"action": "create", "password": "secret"}, replies.append)
+            factory.new.assert_called_once_with(["/bin/twodrive", "share"], 7)
+            raw, _, finished = child.communicate_utf8_async.call_args.args
+            data = EXTENSION.json.loads(raw)["request"]
+            self.assertEqual(data["command"]["password"], "secret")
+            self.assertEqual(data["target"], "identity")
+            self.assertFalse(replies)
+            child.communicate_utf8_finish.return_value = (True, "secret-response", None)
+            finished(child, None)
+            self.assertEqual(replies, [{"error": "share_failed"}])
+            log.assert_not_called()
+
+    def test_confirm_grant_never_reuses_link_password_or_expiry(self):
+        from unittest.mock import Mock
+        window = object.__new__(EXTENSION.ShareWindow)
+        window.scope, window.role, window.hint = Mock(), Mock(), Mock()
+        window.hint.get_text.return_value = "Sign in"
+        window.email, window.password, window.expires = Mock(), Mock(), Mock()
+        window.email.get_text.return_value = " person@example.invalid "
+        window.scope.get_active_id.return_value = "direct"
+        window.role.get_active_id.return_value = "read"
+        window.roles, window.path = {"read": "View"}, "/file"
+        window.confirm = Mock()
+        with patch.object(EXTENSION, "share_text", side_effect=lambda en, zh: en), \
+             patch.object(EXTENSION, "share_request") as request:
+            window.submit()
+            request.assert_not_called()
+            self.assertEqual(window.confirm.call_args.args[-1], {
+                "action": "grant", "email": "person@example.invalid", "role": "read"})
+            window.password.get_text.assert_not_called()
+            window.expires.get_text.assert_not_called()
+
+    def test_unknown_permission_source_hides_mutation_controls(self):
+        from unittest.mock import Mock
+        window = object.__new__(EXTENSION.ShareWindow)
+        window.Gtk, window.rows, window.label, window.button = Mock(), Mock(), Mock(), Mock()
+        window.names, window.roles = {"anonymous": "Anyone"}, {"read": "Can view", "write": "Can edit"}
+        row = dict(scope="anonymous", role="read", inherited=None, password=False,
+                   expires=None, key="k", copy=True, change=True, revoke=True)
+        with patch.object(EXTENSION, "share_text", side_effect=lambda en, zh: en):
+            window.add_permission(row)
+            self.assertIn("Source unknown", window.label.call_args.args[0])
+            window.button.assert_called_once()
+            self.assertEqual(window.button.call_args.args[0], "Copy link")
+            window.button.reset_mock()
+            window.add_permission(dict(row, inherited=False))
+            self.assertEqual(window.button.call_count, 3)
+
+    def test_late_reply_never_overwrites_clipboard_after_close(self):
+        from unittest.mock import Mock
+        window = object.__new__(EXTENSION.ShareWindow)
+        window.closed = window.busy = False
+        window.form, window.refresh, window.rows, window.status = Mock(), Mock(), Mock(), Mock()
+        window.window, window.path, window.target = Mock(), "/file", "identity"
+        with patch.object(EXTENSION, "share_text", side_effect=lambda en, zh: en), \
+             patch.object(EXTENSION, "share_request") as request:
+            window.send({"action": "copy", "key": "key"})
+            window.send({"action": "copy", "key": "key"})
+            request.assert_called_once()
+            window.closed = True
+            request.call_args.args[-1]({"url": "https://example.invalid/link"})
+            window.window.get_clipboard.assert_not_called()
+
+
 class CopyPathTests(unittest.TestCase):
     def test_copy_path_outside_mount_preserves_exact_names(self):
         paths = ["/tmp/a folder/report.txt", '/tmp/a"b$`c']
