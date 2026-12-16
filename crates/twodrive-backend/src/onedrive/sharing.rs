@@ -146,7 +146,7 @@ fn people(p: &Value) -> String {
         .join(", ")
 }
 
-fn describe(p: &Value) -> Result<Value> {
+fn describe(p: &Value, personal: bool) -> Result<Value> {
     let id = text(p, "id")?;
     let link = &p["link"];
     let scope = if link.is_null() {
@@ -154,7 +154,13 @@ fn describe(p: &Value) -> Result<Value> {
     } else {
         link["scope"].as_str().unwrap_or("unknown")
     };
-    let inherited = !p["inheritedFrom"].is_null();
+    // Business and SharePoint omit inheritedFrom even for inherited grants.
+    // Only Personal provides a usable negative signal on a missing field.
+    let inherited = if !p["inheritedFrom"].is_null() {
+        Some(true)
+    } else {
+        personal.then_some(false)
+    };
     let expires = expiration(p)?;
     let expired =
         expires.is_some_and(|s| timestamp(s).is_ok_and(|t| t <= OffsetDateTime::now_utc()));
@@ -162,11 +168,12 @@ fn describe(p: &Value) -> Result<Value> {
     let direct = link.is_null() && recipient(p).is_some();
     let shared_link = matches!(scope, "anonymous" | "organization" | "users")
         && matches!(link["type"].as_str(), Some("view" | "edit"));
-    let manage = !inherited && known && (direct || shared_link);
+    let manage = inherited == Some(false) && known && (direct || shared_link);
     // Revalidate the exact displayed permission on each click. A link or
     // recipient replaced under the same permission ID must not be changed.
     let key = fingerprint(&json!([
         id,
+        inherited,
         link,
         p["roles"],
         p["inheritedFrom"],
@@ -182,7 +189,7 @@ fn describe(p: &Value) -> Result<Value> {
         "key": key, "people": if scope=="users" {people(p)} else {String::new()},
         "scope":scope, "recipient":recipient(p), "role":role(p),"inherited":inherited,
         "expires":expires,"expired":expired,"password":p["hasPassword"]==true,
-        "copy":!inherited && !expired && shared_link && web_url(link).is_ok()
+        "copy":inherited != Some(true) && !expired && shared_link && web_url(link).is_ok()
             && matches!((role(p),link["type"].as_str()), ("read",Some("view")) | ("write",Some("edit"))),
         "change":manage && !expired && (direct || scope=="anonymous"), "revoke":manage
     }))
@@ -322,7 +329,7 @@ impl GraphBackend {
         );
         let selected = |key: &str, capability: &str| -> Result<&Value> {
             for p in &current {
-                let row = describe(p)?;
+                let row = describe(p, personal)?;
                 if row["key"] == key {
                     ensure!(row[capability] == true, "unsupported_share");
                     return Ok(p);
@@ -342,12 +349,31 @@ impl GraphBackend {
         };
         match command {
             Command::List => {
-                let rows = current.iter().map(describe).collect::<Result<Vec<_>>>()?;
+                let rows = current
+                    .iter()
+                    .map(|p| describe(p, personal))
+                    .collect::<Result<Vec<_>>>()?;
                 Ok(json!({"target":identity,"personal":personal,"permissions":rows}))
             }
             Command::Copy { key } => {
                 let p = selected(&key, "copy")?;
-                Ok(json!({"url":web_url(&p["link"])?,"password":p["hasPassword"]==true}))
+                let url = web_url(&p["link"])?;
+                if !personal {
+                    // Unknown inheritance: do not copy a parent folder link.
+                    // No Prefer: redeemSharingLink header or content request.
+                    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+                    let encoded = format!("u!{}", URL_SAFE_NO_PAD.encode(url));
+                    let endpoint = browse::endpoint(&["shares", &encoded, "driveItem"])?;
+                    let resolved = self.browse_json(
+                        &format!("{endpoint}?$select=id,parentReference"),
+                        &mut || Ok(()),
+                    )?;
+                    ensure!(
+                        resolved["id"] == id && resolved["parentReference"]["driveId"] == drive_id,
+                        "link_mismatch"
+                    );
+                }
+                Ok(json!({"url":url,"password":p["hasPassword"]==true}))
             }
             Command::Revoke { key } => {
                 let p = selected(&key, "revoke")?;

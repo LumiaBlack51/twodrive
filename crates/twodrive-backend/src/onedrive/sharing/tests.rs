@@ -92,16 +92,30 @@ fn page_and_copy_only_on_explicit_request() {
     assert!(!listed.to_string().contains("private=1"));
     let row = &listed["permissions"][0];
     assert_eq!(row["copy"], true);
-    let copied = exchange(
-        json!({"action":"copy","key":row["key"]}),
-        vec![
-            get(DRIVE, drive("business")),
-            get(PERMISSIONS, json!({"value":[link()]})),
-            get(ITEM, item()),
-        ],
-    )
-    .unwrap();
+    let copy = |resolved: Value| {
+        exchange(
+            json!({"action":"copy","key":row["key"]}),
+            vec![
+                get(DRIVE, drive("business")),
+                get(PERMISSIONS, json!({"value":[link()]})),
+                get(ITEM, item()),
+                get(
+                    "/v1.0/shares/u!aHR0cHM6Ly9leGFtcGxlLmludmFsaWQvc2hhcmU_cHJpdmF0ZT0x/driveItem?$select=id,parentReference",
+                    resolved,
+                ),
+            ],
+        )
+    };
+    let copied = copy(json!({"id":"remote","parentReference":{"driveId":"d"}})).unwrap();
     assert_eq!(copied["url"], link()["link"]["webUrl"]);
+    for (id, drive) in [("parent", "d"), ("remote", "other")] {
+        assert_eq!(
+            copy(json!({"id":id,"parentReference":{"driveId":drive}}))
+                .unwrap_err()
+                .to_string(),
+            "link_mismatch"
+        );
+    }
 }
 
 #[test]
@@ -154,7 +168,7 @@ fn organization_edit_link_reuse_and_direct_grant_are_separate() {
     existing["roles"] = json!(["write"]);
     existing["link"]["scope"] = json!("organization");
     existing["link"]["type"] = json!("edit");
-    assert_eq!(describe(&existing).unwrap()["change"], false);
+    assert_eq!(describe(&existing, true).unwrap()["change"], false);
     let result = exchange(
         json!({"action":"create","role":"write","scope":"organization"}),
         vec![
@@ -181,7 +195,7 @@ fn organization_edit_link_reuse_and_direct_grant_are_separate() {
 
 #[test]
 fn change_and_revoke_revalidate_the_selected_permission() {
-    let key = describe(&link()).unwrap()["key"].clone();
+    let key = describe(&link(), true).unwrap()["key"].clone();
     for (command, method, body, status, response) in [
         (
             json!({"action":"change","key":key,"role":"write"}),
@@ -223,7 +237,7 @@ fn change_and_revoke_revalidate_the_selected_permission() {
         (changed, key),
         (
             inherited.clone(),
-            describe(&inherited).unwrap()["key"].clone(),
+            describe(&inherited, true).unwrap()["key"].clone(),
         ),
     ] {
         assert!(
@@ -244,14 +258,14 @@ fn change_and_revoke_revalidate_the_selected_permission() {
 fn ignore_unsafe_urls_and_protect_owners_and_expired_links() {
     let mut p = link();
     p["link"]["webUrl"] = json!("file:///secret");
-    assert_eq!(describe(&p).unwrap()["copy"], false);
+    assert_eq!(describe(&p, true).unwrap()["copy"], false);
     p = link();
     p["expirationDateTime"] = json!("2000-01-01T00:00:00Z");
-    assert_eq!(describe(&p).unwrap()["copy"], false);
-    assert_eq!(describe(&p).unwrap()["revoke"], true);
+    assert_eq!(describe(&p, true).unwrap()["copy"], false);
+    assert_eq!(describe(&p, true).unwrap()["revoke"], true);
     let owner = json!({"id":"1","roles":["owner"],"grantedToV2":{"user":{"displayName":"Owner"}}});
-    assert_eq!(describe(&owner).unwrap()["revoke"], false);
-    assert_eq!(describe(&owner).unwrap()["change"], false);
+    assert_eq!(describe(&owner, true).unwrap()["revoke"], false);
+    assert_eq!(describe(&owner, true).unwrap()["change"], false);
 }
 
 #[test]
@@ -323,5 +337,35 @@ fn block_unsynced_changes_and_pending_parent_moves() {
         "relative",
     ] {
         assert!(synced_id(&db, invalid).is_err());
+    }
+}
+
+#[test]
+fn business_unknown_inheritance_never_enables_edit_or_revoke() {
+    let direct =
+        json!({"id":"grant","roles":["read"],"grantedToV2":{"user":{"email":"a@example.invalid"}}});
+    for kind in ["business", "documentLibrary"] {
+        let steps = || {
+            vec![
+                get(DRIVE, drive(kind)),
+                get(PERMISSIONS, json!({"value":[direct,link()]})),
+                get(ITEM, item()),
+            ]
+        };
+        let list = exchange(json!({"action":"list"}), steps()).unwrap();
+        for row in list["permissions"].as_array().unwrap() {
+            assert_eq!(row["change"], false);
+            assert_eq!(row["revoke"], false);
+            assert_eq!(row["inherited"], Value::Null);
+            for command in [
+                json!({"action":"change","key":row["key"],"role":"write"}),
+                json!({"action":"revoke","key":row["key"]}),
+            ] {
+                assert_eq!(
+                    exchange(command, steps()).unwrap_err().to_string(),
+                    "unsupported_share"
+                );
+            }
+        }
     }
 }

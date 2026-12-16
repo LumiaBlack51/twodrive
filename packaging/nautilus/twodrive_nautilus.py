@@ -856,6 +856,8 @@ class ShareWindow:
         details = [name, self.roles.get(p["role"], tr("Other role", "其他角色"))]
         if p["inherited"]:
             details.append(tr("Inherited", "继承权限"))
+        elif p["inherited"] is None:
+            details.append(tr("Source unknown · Manage in OneDrive", "权限来源未知，请在 OneDrive 中管理"))
         if p["password"]:
             details.append(tr("Password protected", "有密码"))
         if p["expires"]:
@@ -868,12 +870,12 @@ class ShareWindow:
         if p["copy"]:
             controls.append(self.button(tr("Copy link", "复制链接"),
                                         lambda: self.send({"action": "copy", "key": key})))
-        if p["change"]:
+        if p["inherited"] is False and p["change"]:
             new = "read" if p["role"] == "write" else "write"
             action = tr("Set to ", "改为") + self.roles[new]
             controls.append(self.button(action, lambda: self.confirm(
                 action + "?", self.path + "\n" + summary, {"action": "change", "key": key, "role": new})))
-        if p["revoke"]:
+        if p["inherited"] is False and p["revoke"]:
             revoke = self.button(tr("Revoke", "撤销"), lambda: self.confirm(
                 tr("Revoke this permission?", "撤销这项权限？"),
                 self.path + "\n" + summary + "\n" + tr("Other permissions are unaffected.", "不影响其他权限。"),

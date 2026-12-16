@@ -478,6 +478,22 @@ class ShareTests(unittest.TestCase):
             window.password.get_text.assert_not_called()
             window.expires.get_text.assert_not_called()
 
+    def test_unknown_permission_source_hides_mutation_controls(self):
+        from unittest.mock import Mock
+        window = object.__new__(EXTENSION.ShareWindow)
+        window.Gtk, window.rows, window.label, window.button = Mock(), Mock(), Mock(), Mock()
+        window.names, window.roles = {"anonymous": "Anyone"}, {"read": "Can view", "write": "Can edit"}
+        row = dict(scope="anonymous", role="read", inherited=None, password=False,
+                   expires=None, key="k", copy=True, change=True, revoke=True)
+        with patch.object(EXTENSION, "share_text", side_effect=lambda en, zh: en):
+            window.add_permission(row)
+            self.assertIn("Source unknown", window.label.call_args.args[0])
+            window.button.assert_called_once()
+            self.assertEqual(window.button.call_args.args[0], "Copy link")
+            window.button.reset_mock()
+            window.add_permission(dict(row, inherited=False))
+            self.assertEqual(window.button.call_count, 3)
+
     def test_late_reply_never_overwrites_clipboard_after_close(self):
         from unittest.mock import Mock
         window = object.__new__(EXTENSION.ShareWindow)
