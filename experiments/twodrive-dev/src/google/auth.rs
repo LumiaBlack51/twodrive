@@ -100,6 +100,8 @@ pub fn client(route: &str) -> anyhow::Result<Client> {
     Ok(if route == "direct" {
         builder.no_proxy()
     } else {
+        #[cfg(target_os = "linux")]
+        let builder = super::linux_proxy::configure(builder);
         builder
     }
     .build()?)

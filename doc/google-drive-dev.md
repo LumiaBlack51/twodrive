@@ -90,3 +90,11 @@ Google Provider 现补齐 `storage_usage`，仅查询既有 Drive v2 `about` 的
 只读窗口观察 Google 已连接并能显示根目录；另三个网盘的所属挂载进程存在。Google 自动挂载被提前存在的普通空目标目录拒绝，该目录已改名保留，原 `D:\TwoDrive\GoogleDrive` 路径释放；等待用户点击重试，没有鼠标控制或另行云盘探针。目录来源未确认，不将它归因于容量或代理改动。真实容量显示、Google 挂载读取和新退出体验仍待用户验收，不把本机进程检查当成文件可读或 hosted CI 已通过；未合并或发布正式 Release。
 
 后续用户验收（2026-10-29 记录）：用户明确回复“容量和挂载正常，退出也改善了”，完成新包容量显示、挂载可用及退出体验的人工验收。保留以上部署时的观察记录；没有因此新增独立云盘探针、文件字节比对、真实写入或退出阶段计时。生产代码保持此前已通过 126 次 Rust 执行、81 项 Flutter 与实际包回归的版本；本轮仅提交验收记录，不重新运行相同构建或把用户反馈当作 hosted CI 结果。
+
+## 2026-12-24 Linux 桌面代理
+
+Google Drive 使用 `system` 时，显式设置的 `HTTPS_PROXY`、`ALL_PROXY` 及其小写形式继续由 reqwest 处理。没有这些变量时，创建 Google 客户端会通过桌面会话的 `org.freedesktop.portal.ProxyResolver` 分别查询 Google OAuth 和 Drive API 的 HTTPS 站点，合计最多等待两秒。查询只传固定站点地址，不传令牌、文件路径或上传会话。使用返回列表中优先的 HTTP 或 HTTPS 代理，遇到 `direct://` 则直连，保留 `NO_PROXY` 和 `no_proxy` 例外。无可用桌面解析结果时沿用 reqwest 的默认行为。
+
+手动选择 `direct` 会禁用代理并跳过桌面查询。代理设置发生改变后，重新连接可读取新配置。此实现不监听代理变更，不修改操作系统、其他网盘或浏览器的网络设置。
+
+构建 `google-transport` 示例后，可用 `scripts/verify-google-system-proxy.py` 比较本机 HTTP 代理、系统设置和直连。该工具只对公开令牌端点执行无凭据 GET，HTTP 404 表示端点可达。需要验证已有账号时，还应检查恢复连接后的账号绑定和挂载状态，见 [TD-20261224-GOOGLE-LINUX-PROXY](incidents.md#td-20261224-google-linux-proxy-使用系统代理时-google-drive-恢复连接超时)。
