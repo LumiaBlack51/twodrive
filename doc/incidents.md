@@ -1,5 +1,40 @@
 # TwoDrive 故障记录
 
+## TD-20261226-29：跨平台恢复测试缺少 Windows 下的 SQLite 测试依赖
+
+- 日期：2026-12-26
+- 状态：已定位并补齐清单，本机依赖图和 Linux 定向回归通过，Windows 原生编译待复核。
+- 影响版本与环境：稳定版候选 `437873e` 的 Windows 测试构建，未发布。
+- 关联历史故障：TD-20261226-27。本次移植了开发版的固定入队秒数测试，遗漏了对应测试依赖。与开发版 TD-20261226-25 的独立工作区依赖问题分别处理。
+
+### 症状与影响
+
+[Windows 原生检查](https://github.com/LumiaBlack51/twodrive/actions/runs/51898442050/job/160456000371) 在编译 `missing_upload_tests.rs` 时报告 E0433，跨秒回归未运行。
+
+### 触发条件与复现
+
+对稳定版 `twodrive-fs` 的测试使用 `x86_64-pc-windows-msvc` 目标。Linux 可以编译同一测试。
+
+### 根因与证据
+
+稳定版仅在 Unix 生产依赖中启用 `rusqlite`，而新测试在两个平台上都用它写入合成时间戳。修改前 `cargo tree --locked -p twodrive-fs --target x86_64-pc-windows-msvc --depth 1` 没有这项直接依赖。
+
+### 解决办法与恢复操作
+
+为测试显式声明工作区已经锁定的 `rusqlite`，保留 Unix 生产依赖，不跳过 Windows 测试。未更改安装文件或运行数据。
+
+### 验证结果与边界
+
+修改后 Windows 目标的直接测试依赖包含 `rusqlite 0.32.1`，该目标的常规依赖树与修改前逐字相同。Linux 跨秒回归、严格 Clippy、两份锁文件校验和 Debian 政策检查通过。依赖图不代表 Windows 原生执行结果。
+
+### 防复发措施与后续
+
+跨分支同步测试时核对目标条件和依赖清单，保留 Windows 原生测试编译及固定秒数的恢复顺序检查。
+
+### 交付记录
+
+[稳定版 PR #132](https://github.com/LumiaBlack51/twodrive/pull/132)，修正提交及正式发布待补充。
+
 ## TD-20261226-27：稳定版恢复副本与父目录跨秒入队时，Windows 回归错误要求一轮完成
 
 - 日期：2026-12-26
