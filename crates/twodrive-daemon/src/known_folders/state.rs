@@ -1,11 +1,11 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 use twodrive_core::now_unix;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct KnownFolderRoot {
     pub(super) local: PathBuf,
     pub(super) remote: String,
@@ -18,19 +18,40 @@ pub(super) struct KnownFolderUploadJob {
     pub(super) snapshot: FileSnapshot,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+// A redirected job and a paused job can refer to the same local file.
+pub(super) type UploadKey = (String, String);
+
+impl KnownFolderUploadJob {
+    pub(super) fn key(&self) -> UploadKey {
+        (
+            self.local_path.to_string_lossy().into_owned(),
+            self.remote_path.clone(),
+        )
+    }
+}
+
+#[derive(Debug, Default)]
 pub(super) struct KnownFolderState {
-    #[serde(skip)]
+    // A missed initial baseline retains its original Unix nanosecond cutoff.
+    // Ordinary scans use None and must enqueue newly discovered files.
+    pub(super) scan_errors: HashMap<(KnownFolderRoot, PathBuf), Option<i64>>,
+    pub(super) watch_repairs: HashSet<(KnownFolderRoot, PathBuf)>,
+    pub(super) scan_errors_changed: bool,
+    pub(super) adopted: HashSet<UploadKey>,
     pub(super) rate_deferred: bool,
-    #[serde(skip)]
+    pub(super) paused_count: usize,
     pub(super) rate: std::sync::Arc<std::sync::Mutex<super::rate::UploadRate>>,
-    #[serde(skip)]
     pub(super) storage: Option<rusqlite::Connection>,
-    #[serde(default)]
     pub(super) baseline_initialized: bool,
-    #[serde(default)]
+    pub(super) files: HashMap<UploadKey, FileSnapshot>,
+    pub(super) pending: HashMap<UploadKey, FileSnapshot>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub(super) struct LegacyState {
+    pub(super) baseline_initialized: bool,
     pub(super) files: HashMap<String, FileSnapshot>,
-    #[serde(default)]
     pub(super) pending: HashMap<String, PendingKnownFolderUpload>,
 }
 
@@ -41,31 +62,15 @@ pub(super) struct PendingKnownFolderUpload {
 }
 
 impl KnownFolderState {
-    pub(super) fn remove_path(&mut self, path: &Path) {
-        let key = path.to_string_lossy();
-        self.files.retain(|local_path, _| {
-            local_path != key.as_ref() && !local_path.starts_with(&format!("{key}/"))
-        });
-        self.pending.retain(|local_path, _| {
-            local_path != key.as_ref() && !local_path.starts_with(&format!("{key}/"))
-        });
-    }
-
-    pub(super) fn prune_missing_pending(&mut self) -> usize {
-        let missing = self
-            .pending
-            .keys()
-            .filter(|local_path| !Path::new(local_path).is_file())
-            .cloned()
-            .collect::<Vec<_>>();
-        for local_path in &missing {
-            eprintln!(
-                "twodrive: dropping queued known folder upload because the local file is gone: {local_path}"
-            );
-            self.pending.remove(local_path);
-            self.files.remove(local_path);
-        }
-        missing.len()
+    pub(super) fn remove_path(&mut self, root: &KnownFolderRoot, path: &Path) {
+        // A deletion in one mapping must not consume a different paused job.
+        let keep = |(local, remote): &UploadKey, _: &mut FileSnapshot| {
+            let local = Path::new(local);
+            !local.starts_with(path)
+                || !super::scan::remote_path_for(root, local).is_ok_and(|target| &target == remote)
+        };
+        self.files.retain(keep);
+        self.pending.retain(keep);
     }
 }
 
@@ -73,17 +78,50 @@ impl KnownFolderState {
 pub(super) struct FileSnapshot {
     pub(super) size: u64,
     pub(super) modified_unix: i64,
-    #[serde(default)]
+    #[serde(default = "unknown_nanos")]
     pub(super) modified_nanos: u32,
+    // Legacy rows did not capture identity. Keep NULL distinct from a genuine
+    // all-zero timestamp and do not assume a signed SQLite integer fits an inode.
+    #[serde(default)]
+    pub(super) change_stamp: Option<String>,
+}
+
+// Reserve a value outside the subsecond range. Zero is a real timestamp,
+// and a source may still be offline when importing a seconds-only JSON file.
+pub(super) const UNKNOWN_NANOS: u32 = 1_000_000_000;
+fn unknown_nanos() -> u32 {
+    UNKNOWN_NANOS
 }
 
 impl FileSnapshot {
+    pub(super) fn matches_legacy(&self, current: &Self) -> bool {
+        self.change_stamp.is_none()
+            && self.size == current.size
+            && self.modified_unix == current.modified_unix
+            && (self.modified_nanos == UNKNOWN_NANOS
+                || self.modified_nanos == current.modified_nanos)
+    }
+
     pub(super) fn from_metadata(metadata: &fs::Metadata) -> Self {
         let modified = metadata
             .modified()
             .ok()
             .and_then(|time| time.duration_since(UNIX_EPOCH).ok());
+        #[cfg(unix)]
+        let change_stamp = {
+            use std::os::unix::fs::MetadataExt;
+            Some(format!(
+                "{}:{}:{}:{}",
+                metadata.dev(),
+                metadata.ino(),
+                metadata.ctime(),
+                metadata.ctime_nsec()
+            ))
+        };
+        #[cfg(not(unix))]
+        let change_stamp = None;
         Self {
+            change_stamp,
             size: metadata.len(),
             modified_unix: modified
                 .map(|duration| duration.as_secs() as i64)

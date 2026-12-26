@@ -23,6 +23,10 @@ Local review candidate: SMB2/3 uses the existing connection form and file browse
 
 根 URL 应指向启用了 WebDAV 的共享目录。读取、上传、条件覆盖、新建目录、移动、删除和文件夹备份依赖服务端权限和协议实现。S3、SMB、FTP 等需要各自适配器，不能只填进 WebDAV 地址。
 
+从 Development 0.3.7 起，可编辑 WebDAV 挂载在删除和移动前要求服务器返回有效的强 ETag，并用 `If-Match` 限定源版本。服务器必须执行条件请求。缺少强 ETag 或版本已改变时，请先刷新并核对远端内容。使用 Office 临时锁队列的连接若报告同名锁冲突，请先核对其他编辑器及本机恢复目录，保留未完成的编辑。
+
+Starting with Development 0.3.7, editable WebDAV mounts require a strong ETag for deletes and moves. The server must enforce `If-Match` on the source. If the ETag is unavailable or the version changed, refresh and check the remote file. For connections using the Office lock queue, check other editors and the local recovery directory before retrying a conflicted lock. Keep all unsent edits.
+
 ## OneDrive 与 Google Drive
 
 选择 **OneDrive**，填写连接名称并保存，点击“登录并使用”，尚未登录时在系统浏览器完成 Microsoft 登录。登录和缓存使用 Development 独立目录，不修改稳定版服务及其配置；OneDrive 当前使用系统路由/代理。普通文件支持读写、修改、移动、删除，Linux 可挂载，文件夹备份使用既有流程。新增对象使用冲突失败策略；覆盖必须具有现存对象的明确版本。可保存多个账号配置，浏览器若自动选中账号，可在 Microsoft 页面选择另一个账号。

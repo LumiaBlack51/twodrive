@@ -714,22 +714,43 @@ impl WebDavBackend {
         self.check_write()?;
         let request = self.request("PUT", path)?;
         Ok(if let Some(etag) = if_match {
-            ensure!(
-                !etag.is_empty(),
-                "server has no ETag; cannot safely overwrite"
-            );
-            ensure!(
-                etag.starts_with('"')
-                    && etag.ends_with('"')
-                    && etag.len() >= 2
-                    && !etag[1..etag.len() - 1].contains(['"', '\r', '\n']),
-                "conditional writes require one quoted strong ETag"
-            );
-            request.header("If-Match", etag)
+            request.header("If-Match", strong_etag(etag)?)
         } else {
             request.header("If-None-Match", "*")
         })
     }
+    fn move_to(&self, id: &str, to: &str, version: Option<&str>) -> anyhow::Result<MetadataEntry> {
+        self.check_write()?;
+        let mut request = self
+            .request("MOVE", id)?
+            .header("Destination", self.url(to)?.as_str())
+            .header("Overwrite", "F");
+        if let Some(version) = version {
+            request = request.header("If-Match", strong_etag(version)?);
+        }
+        self.send("MOVE", request)?;
+        self.get_metadata_by_path(to)?
+            .context("moved DAV resource not found")
+    }
+}
+
+/// Only this fixed error is surfaced by the bridge. Provider errors can
+/// contain paths and connection details and must not be returned verbatim.
+#[derive(Debug, thiserror::Error)]
+#[error("conditional writes require one quoted strong ETag")]
+pub(crate) struct StrongVersionRequired;
+
+fn strong_etag(etag: &str) -> anyhow::Result<&str> {
+    ensure!(
+        etag.starts_with('"')
+            && etag.ends_with('"')
+            && etag.len() >= 2
+            && etag.as_bytes()[1..etag.len() - 1]
+                .iter()
+                .all(|b| matches!(b, 0x21 | 0x23..=0x7e | 0x80..=0xff)),
+        StrongVersionRequired
+    );
+    Ok(etag)
 }
 
 fn is_dav(node: Node<'_, '_>, name: &str) -> bool {
@@ -942,15 +963,7 @@ impl CloudBackend for WebDavBackend {
         Ok(entry)
     }
     fn rename(&self, id: &str, path: &str) -> anyhow::Result<MetadataEntry> {
-        self.check_write()?;
-        self.send(
-            "MOVE",
-            self.request("MOVE", id)?
-                .header("Destination", self.url(path)?.as_str())
-                .header("Overwrite", "F"),
-        )?;
-        self.get_metadata_by_path(path)?
-            .context("moved DAV resource not found")
+        self.move_to(id, path, None)
     }
     fn delete(&self, id: &str) -> anyhow::Result<()> {
         self.check_write()?;
@@ -969,6 +982,18 @@ impl CloudBackend for WebDavBackend {
 }
 
 impl crate::provider::Provider for WebDavBackend {
+    fn rename_checked(&self, source: &MetadataEntry, to: &str) -> anyhow::Result<MetadataEntry> {
+        self.move_to(&source.remote_id, to, Some(&source.etag))
+    }
+    fn delete_checked(&self, source: &MetadataEntry) -> anyhow::Result<()> {
+        self.check_write()?;
+        self.send(
+            "DELETE",
+            self.request("DELETE", &source.remote_id)?
+                .header("If-Match", strong_etag(&source.etag)?),
+        )?;
+        Ok(())
+    }
     fn storage_usage(
         &self,
         check: &mut dyn FnMut() -> anyhow::Result<()>,

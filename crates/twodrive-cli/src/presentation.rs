@@ -200,7 +200,7 @@ pub(crate) fn emblem_for_state(state: FileState) -> &'static str {
         FileState::Cached => "emblem-twodrive-synced",
         FileState::Pinned => "emblem-twodrive-pinned",
         FileState::LocalOnly | FileState::Dirty => "emblem-documents",
-        FileState::Conflict | FileState::Error => "emblem-twodrive-error",
+        FileState::Incomplete | FileState::Conflict | FileState::Error => "emblem-twodrive-error",
     }
 }
 
