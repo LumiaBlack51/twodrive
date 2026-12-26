@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -201,17 +201,25 @@ fn snapshot(source: &Path, target: &Path, paused: &Path) -> anyhow::Result<Strin
     );
     Ok(format!("{:x}", hash.finalize()))
 }
-fn ensure_directory(backend: &Backend, path: &str) -> anyhow::Result<()> {
+fn ensure_directory(
+    backend: &Backend,
+    path: &str,
+    checked: &mut BTreeSet<String>,
+) -> anyhow::Result<()> {
     let mut current = String::new();
     for part in path.trim_matches('/').split('/') {
         current.push('/');
         current.push_str(part);
+        if checked.contains(&current) {
+            continue;
+        }
         match backend.get_metadata_by_path(&current)? {
             Some(m) => ensure!(m.is_dir, "远端路径已存在同名文件"),
             None => {
                 backend.create_folder(&current)?;
             }
         }
+        checked.insert(current.clone());
     }
     Ok(())
 }
@@ -306,6 +314,7 @@ pub fn run(
             validate(&selected, p, state, &protected)?;
             s.save("report.json", &status)?;
             let mut seen = 0;
+            let mut checked_directories = BTreeSet::new();
             for folder in &selected {
                 let root = folder.local.canonicalize()?;
                 if is_excluded(&root) {
@@ -314,7 +323,7 @@ pub fn run(
                 let mut queue = vec![(root.clone(), folder.remote.clone())];
                 while let Some((local, remote)) = queue.pop() {
                     ensure!(!paused.exists(), "同步已暂停");
-                    ensure_directory(&backend, &remote)?;
+                    ensure_directory(&backend, &remote, &mut checked_directories)?;
                     for item in fs::read_dir(&local)? {
                         let item = item?;
                         let kind = item.file_type()?;
@@ -466,6 +475,119 @@ mod tests {
         save_folders(&state, &profile, &[]).unwrap();
         assert!(!prepare_worker(&state, &profile).unwrap());
         assert_eq!(report(&state, &profile).unwrap()["state"], "idle");
+    }
+
+    #[test]
+    fn original_path_scan_checks_each_remote_directory_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = State::new(temp.path().join("state")).unwrap();
+        let profile = Profile {
+            id: "directory-lookups".into(),
+            mount_path: temp.path().join("mount"),
+            ..Default::default()
+        };
+        let source = temp.path().join("source");
+        fs::create_dir_all(source.join("shared/left/empty")).unwrap();
+        fs::create_dir_all(source.join("shared/right/empty")).unwrap();
+        save_folders(
+            &state,
+            &profile,
+            &[Folder {
+                local: source.clone(),
+                remote: "/backup".into(),
+                enabled: true,
+            }],
+        )
+        .unwrap();
+        let dir = directory(&state, &profile).unwrap();
+        let provider = OpaqueProvider::default();
+        provider.create_folder("/backup").unwrap();
+        provider.create_folder("/backup/shared").unwrap();
+        provider.create_folder("/backup/shared/left").unwrap();
+        let unchanged = source.join("shared/left/unchanged.txt");
+        fs::write(&unchanged, b"unchanged").unwrap();
+        let info = fs::metadata(&unchanged).unwrap();
+        let entry = provider
+            .upload("/backup/shared/left/unchanged.txt", b"unchanged".to_vec())
+            .unwrap();
+        let manifest = Manifest {
+            binding: "fixture".into(),
+            files: BTreeMap::from([(
+                entry.path,
+                Record {
+                    hash: format!("{:x}", Sha256::digest(b"unchanged")),
+                    etag: Some(entry.etag),
+                    fingerprint: format!("{}:{:?}", info.len(), info.modified().unwrap()),
+                    ..Default::default()
+                },
+            )]),
+        };
+        dir.save("manifest.json", &manifest).unwrap();
+
+        let backend = Backend::new(provider.clone());
+        let worker =
+            thread::spawn(move || run(&state, &profile, backend, "fixture".into(), vec![]));
+        let report_path = dir.dir.join("report.json");
+        let wait_for_round = |after| {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                let report = fs::File::open(&report_path).ok().and_then(|file| {
+                    let modified = file.metadata().ok()?.modified().ok()?;
+                    let report = serde_json::from_reader::<_, Value>(file).ok()?;
+                    Some((report, modified))
+                });
+                if let Some((value, modified)) = report
+                    && modified > after
+                    && matches!(value["state"].as_str(), Some("idle" | "error"))
+                {
+                    break (value, modified);
+                }
+                if worker.is_finished() || Instant::now() >= deadline {
+                    break (Value::Null, after);
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let (first, first_finished) = wait_for_round(std::time::UNIX_EPOCH);
+        let mut first_lookups = std::mem::take(&mut *provider.metadata_lookups.lock().unwrap());
+        let empty = "/backup/shared/left/empty";
+        let moved = provider
+            .list_all()
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.path == empty);
+        if let Some(entry) = &moved {
+            provider
+                .rename(&entry.remote_id, "/backup/moved-empty")
+                .unwrap();
+        }
+        let (second, _) = wait_for_round(first_finished);
+        fs::write(dir.dir.join("folders.json"), b"stop disposable worker").unwrap();
+        assert!(worker.join().unwrap().is_err());
+        assert_eq!(first["state"], "idle", "{first}");
+        assert_eq!(second["state"], "idle", "{second}");
+
+        let expected = [
+            "/backup",
+            "/backup/shared",
+            "/backup/shared/left",
+            "/backup/shared/left/empty",
+            "/backup/shared/right",
+            "/backup/shared/right/empty",
+        ];
+        first_lookups.sort();
+        assert_eq!(first_lookups, expected);
+        let mut second_lookups = provider.metadata_lookups.lock().unwrap().clone();
+        second_lookups.sort();
+        assert_eq!(second_lookups, expected);
+        let remote = provider.list_all().unwrap();
+        assert!(expected.iter().all(|path| {
+            remote
+                .iter()
+                .any(|entry| entry.is_dir && entry.path.as_str() == *path)
+        }));
+        let recovered = remote.iter().find(|entry| entry.path == empty).unwrap();
+        assert_ne!(recovered.remote_id, moved.unwrap().remote_id);
     }
 
     #[test]
