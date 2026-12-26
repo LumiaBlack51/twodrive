@@ -242,35 +242,6 @@ async fn registration_diagnostics(endpoint: &Endpoint) {
     eprintln!("network: registration diagnostic native_aps_dns={native}");
 }
 
-#[cfg(test)]
-mod diagnostic_tests {
-    use super::error_categories;
-
-    #[test]
-    fn diagnostics_keep_io_code_without_upstream_secrets() {
-        let secret_error = n0_error::AnyError::from_string(
-            "proxy failed for https://user:private-password@proxy.test/?token=private-token".into(),
-        );
-        assert_eq!(error_categories(&secret_error), ["proxy"]);
-        let os_error = std::io::Error::from_raw_os_error(10061);
-        let categories = error_categories(&os_error);
-        assert!(categories[0].contains("10061"));
-        assert!(!categories[0].contains("private-"));
-        assert_eq!(
-            error_categories(&n0_error::AnyError::from_string(
-                "domain name does not exist (NXDOMAIN)".into()
-            )),
-            ["dns_nxdomain"]
-        );
-        assert_eq!(
-            error_categories(&n0_error::AnyError::from_string(
-                "no nameserver returned a usable response".into()
-            )),
-            ["dns_no_usable_response"]
-        );
-    }
-}
-
 /// Retry a failed transport before sending authorization or consuming an invite.
 pub async fn connect_client(
     state: &State,
@@ -872,5 +843,34 @@ pub async fn local_webdav(
                 .serve_connection(TokioIo::new(socket), service)
                 .await;
         });
+    }
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::error_categories;
+
+    #[test]
+    fn diagnostics_keep_io_code_without_upstream_secrets() {
+        let secret_error = n0_error::AnyError::from_string(
+            "proxy failed for https://user:private-password@proxy.test/?token=private-token".into(),
+        );
+        assert_eq!(error_categories(&secret_error), ["proxy"]);
+        let os_error = std::io::Error::from_raw_os_error(10061);
+        let categories = error_categories(&os_error);
+        assert!(categories[0].contains("10061"));
+        assert!(!categories[0].contains("private-"));
+        assert_eq!(
+            error_categories(&n0_error::AnyError::from_string(
+                "domain name does not exist (NXDOMAIN)".into()
+            )),
+            ["dns_nxdomain"]
+        );
+        assert_eq!(
+            error_categories(&n0_error::AnyError::from_string(
+                "no nameserver returned a usable response".into()
+            )),
+            ["dns_no_usable_response"]
+        );
     }
 }

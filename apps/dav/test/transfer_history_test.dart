@@ -65,7 +65,7 @@ class HistoryClient extends StorageClient {
 
 Future<File> stubEngine(Directory directory) async {
   final engine = File('${directory.path}/engine');
-  await engine.writeAsString('#!/bin/sh\nexec cat >/dev/null\n');
+  await engine.writeAsString('#!/bin/sh\ncat >/dev/null\n');
   expect((await Process.run('chmod', ['700', engine.path])).exitCode, 0);
   return engine;
 }

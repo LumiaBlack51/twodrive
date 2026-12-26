@@ -191,6 +191,35 @@ pub(crate) mod tests {
         assert_eq!(entries[1].path, "/file.txt");
     }
     #[test]
+    fn filesystem_create_uses_graph_exclusion_and_classifies_name_conflicts() {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let (sandbox, graph) = backend(&server);
+        let source = sandbox.0.join("source");
+        std::fs::write(&source, b"data").unwrap();
+        let worker = std::thread::spawn(move || {
+            let q = server
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            let exclusive = q.url().contains("conflictBehavior=fail")
+                && q.headers()
+                    .iter()
+                    .any(|h| h.field.equiv("If-None-Match") && h.value.as_str() == "*");
+            q.respond(
+                Response::from_string(r#"{"error":{"code":"nameAlreadyExists"}}"#)
+                    .with_status_code(409),
+            )
+            .unwrap();
+            exclusive
+        });
+        let err = graph
+            .upload_file_with_version("/file", &source, None, None, &mut |_, _| Ok(()))
+            .unwrap_err();
+        assert!(worker.join().unwrap());
+        assert!(graph.is_conflict_error(&err));
+    }
+
+    #[test]
     fn desktop_create_only_requests_fail_on_name_races_and_updates_require_version() {
         let server = Server::http("127.0.0.1:0").unwrap();
         let (sandbox, graph) = backend(&server);

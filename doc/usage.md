@@ -8,6 +8,16 @@ Open `~/TwoDrive/OneDrive` in GNOME Files (Nautilus). Directory entries come fro
 
 Create, edit, rename, move, and delete through the mount. Changes are committed locally before background Graph operations finish. Watch the [status emblems](../README.md#files-on-demand-at-a-glance), rather than treating an editor's successful save as cloud completion. Reading uncached content requires connectivity.
 
+### Interrupted downloads and metadata refreshes
+
+A valid short range resumes at the next byte. TwoDrive checks the range and its length before accepting the file. It accepts a whole-file response only on the first request. If a requested range returns no bytes while data is still missing, the download fails with `download_range_no_progress`. TwoDrive discards the partial download. Reopen the file to retry.
+
+The Linux mount and CLI check OneDrive delta pages before applying the batch. A repeated page, invalid continuation, missing final cursor or exceeded limit stops the refresh and keeps the previous cursor. One pass accepts up to 100,000 pages and 2,000,000 items including deletion notices, with at most 16 MiB of response data per page and 2 GiB in total. These limits apply to metadata responses only. The next refresh retries from the previous cursor. If errors persist, report the error code without copying continuation links. On unmount the client checks for cancellation between pages and during retry delays. An HTTP request already in progress can still wait for its timeout.
+
+If a write on the ordinary FUSE mount fails, TwoDrive keeps the available local bytes and pauses upload of that revision (`incomplete`, error emblem). Save a separate recovery copy first. To resume, save a complete replacement or truncate and rewrite the file from a verified copy. A successful flush alone cannot confirm the missing bytes. If the application stopped without reporting a write error, restart recovery continues to use the actual cached bytes.
+
+GNOME Files requests status badges in batches of up to 500 paths. It continues polling the 500 most recently seen paths. A failed **Sync** command reports failure even when the command returns no message.
+
 ## Keep or release content
 
 Cloud deletion can remain pending after a path disappears locally. `twodrive status`
@@ -80,6 +90,10 @@ TwoDrive is experimental, not a backup system. Keep independent copies. Local re
 
 Renaming during an upload keeps the local identity and replays the latest cloud destination. Atomic saves into a renamed file retain that pending move. Names containing unsupported characters stay local until corrected; rename and folder creation validate names before contacting OneDrive.
 
+If another device creates the same filename while you are offline, the Linux mount keeps the cloud item under that name and tries to save your file as a separate `TwoDrive conflict` copy. A collision at the copy's name leaves your edit pending locally. After a lost reply, recovery may read the remote file to compare its contents with the recorded upload before confirming it. Keep the local cache until synchronization finishes.
+
+If you delete a new local file before the provider acknowledges its creation, a cloud file with the same name and bytes may belong to someone else. TwoDrive retains the unresolved deletion and cache until it can identify the upload. This can delay a new upload at that name.
+
 On an ETag conflict, TwoDrive attempts to retain the cloud version under its original name and upload the local edit as a `TwoDrive conflict` copy. If an upload returns a data-endpoint 404 and a separate lookup confirms that its bound cloud ID is absent, TwoDrive also preserves the local edit as a conflict copy. It does not recreate the original name or overwrite a replacement at that name. Once the copy is acknowledged and recorded, only the matching old generation is retired; a concurrent newer save remains pending. This is not document merging. Existing duplicate cloud directories need separate reconciliation. Unsupported OneDrive filenames, including `:` or `?`, can block uploads while retaining local content; inspect the error and rename appropriately.
 
 Tokens are plaintext JSON with mode `0600`; Secret Service is not implemented. Do not share tokens, OAuth callback URLs, or upload-session URLs. `twodrive logout` removes the local token file only: stop the daemon first, since a running process can retain tokens in memory. It does not revoke account-side consent.
@@ -120,6 +134,14 @@ Editor data changes and atomic saves share the configured debounce (default 5 se
 Normal events only update in-memory counters. Project discovery runs only after file churn reaches its limit or aggregate repeated changes reach the project threshold. It checks for the nearest `.git`, `package.json`, `Cargo.toml`, `pyproject.toml`, `go.mod`, `pom.xml`, `build.gradle` or `build.gradle.kts`, at most eight directories upward and never above the configured source. Positive and negative results are cached for the window. At most eight uncached ancestor searches run per window (at most 512 marker metadata checks); additional unknown roots retain file protection until a later window. There is no background project search. Unrecognized projects retain file protection only. Optional `upload_rate_roots` (absolute or `~/` paths) override discovery, with the most specific matching root taking priority. Budgets and discovery caches reset on daemon restart; they protect resource use rather than enforce a durable quota.
 
 Known-folder state now uses `known-folders-state.sqlite3` in the data directory. A legacy `known-folders-state.json` is imported in one transaction and retained as a rollback snapshot; subsequent progress is stored in SQLite, so that JSON is no longer a live queue. Preserve the SQLite state, legacy snapshot and existing recovery state during backup or rollback. Completed uploads update only their own snapshot and queue row. No pending source content is copied into this database.
+
+On Linux, file identity and status change time help detect replacements and edits that preserve length and modification time. Older snapshots lack this evidence. The upgrade does not reread every file to reconstruct past edits. Compare local and cloud copies if you suspect an earlier missed upload. Changes to the device number, inode or status change time (including permission changes) can also trigger an upload. Filesystems with coarse or unreliable metadata can still miss changes.
+
+If a subfolder cannot be read, the watcher keeps existing snapshots and jobs, continues with accessible paths and retries. Check warnings in `twodrive known-folders status` and verify permissions. For a subtree missed during the initial baseline, the watcher uses status change time to distinguish later changes from older files when access returns. Check whether existing files there still need uploading.
+
+After a restart, a saved upload runs only if a ready source still maps that file to the saved destination. Other jobs stay paused in SQLite. Check the daemon log and `twodrive known-folders status`. Restoring the original mapping can resume those jobs with the **latest local contents**. A scan of a changed destination can send existing files there, so check the destination before restarting. Old cloud copies are left alone.
+
+On first upgrade, old snapshots without destination information use the saved job's destination where available. The remaining snapshots adopt the first matching ready mapping as their baseline to avoid uploading unchanged history. An earlier change of destination cannot be inferred from those snapshots. Check that the intended files are present. Keep the pre-upgrade database with the previous program for rollback.
 
 ## Paths and diagnostics
 

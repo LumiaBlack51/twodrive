@@ -11,6 +11,7 @@ use twodrive_dev::{
     provider::{Capabilities, Progress, Provider},
 };
 
+type MetadataHook = Arc<dyn Fn(&str) -> anyhow::Result<()> + Send + Sync>;
 type Files = BTreeMap<String, (MetadataEntry, Vec<u8>)>;
 
 #[derive(Clone)]
@@ -18,6 +19,7 @@ pub struct OpaqueProvider {
     files: Arc<Mutex<Files>>,
     pub caps: Capabilities,
     pub download_gate: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub after_metadata: Option<MetadataHook>,
     pub metadata_lookups: Arc<Mutex<Vec<String>>>,
     pub directory_lookups: Arc<Mutex<Vec<String>>>,
     pub mutation_gate: Option<Arc<Mutex<()>>>,
@@ -30,6 +32,7 @@ impl Default for OpaqueProvider {
         Self {
             files: Arc::default(),
             download_gate: None,
+            after_metadata: None,
             metadata_lookups: Arc::default(),
             directory_lookups: Arc::default(),
             mutation_gate: None,
@@ -129,7 +132,11 @@ impl CloudBackend for OpaqueProvider {
         if path == "/" {
             return Ok(Some(MetadataEntry::new_dir("opaque-root", "/", 42, "1")));
         }
-        Ok(self.list_all()?.into_iter().find(|m| m.path == path))
+        let result = self.list_all()?.into_iter().find(|m| m.path == path);
+        if let Some(hook) = &self.after_metadata {
+            hook(path)?;
+        }
+        Ok(result)
     }
     fn download(&self, id: &str) -> anyhow::Result<Vec<u8>> {
         Ok(self.by_id(id)?.1)
