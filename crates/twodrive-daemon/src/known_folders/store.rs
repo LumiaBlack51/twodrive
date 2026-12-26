@@ -1,5 +1,4 @@
-use super::scan::{matching_root, remote_path_for, source_metadata};
-use super::state::UNKNOWN_NANOS;
+use super::scan::remote_path_for;
 use super::state::{
     FileSnapshot, KnownFolderRoot, KnownFolderState, KnownFolderUploadJob, LegacyState, UploadKey,
 };
@@ -46,7 +45,20 @@ fn open(data_dir: &Path) -> anyhow::Result<Connection> {
              PRAGMA user_version=1;",
         )?;
     } else {
-        anyhow::ensure!(version == 1, "unknown known-folder database version");
+        anyhow::ensure!(
+            matches!(version, 1 | 2),
+            "unknown known-folder database version"
+        );
+    }
+    if version < 2 {
+        tx.execute_batch(
+            "ALTER TABLE files ADD COLUMN change_stamp TEXT;
+             ALTER TABLE pending ADD COLUMN change_stamp TEXT;
+             CREATE TABLE scan_errors (
+                 source TEXT NOT NULL, remote TEXT NOT NULL, path BLOB NOT NULL,
+                 baseline_ns INTEGER, PRIMARY KEY(source, remote, path));
+             PRAGMA user_version=2;",
+        )?;
     }
     tx.commit()?;
     Ok(conn)
@@ -59,8 +71,36 @@ fn read_snapshot(row: &rusqlite::Row<'_>) -> rusqlite::Result<(UploadKey, FileSn
             size: row.get(2)?,
             modified_unix: row.get(3)?,
             modified_nanos: row.get(4)?,
+            change_stamp: row.get(5)?,
         },
     ))
+}
+
+fn save_scan_errors(
+    tx: &rusqlite::Transaction<'_>,
+    errors: &std::collections::HashMap<(KnownFolderRoot, std::path::PathBuf), Option<i64>>,
+    initialized: bool,
+) -> anyhow::Result<()> {
+    tx.execute("DELETE FROM scan_errors", [])?;
+    let mut stmt = tx.prepare("INSERT INTO scan_errors VALUES (?1,?2,?3,?4)")?;
+    for ((root, path), baseline) in errors {
+        // Distinct non-UTF-8 directory names must not collide on restart.
+        #[cfg(unix)]
+        let path = std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str());
+        #[cfg(not(unix))]
+        let path = path.to_string_lossy();
+        stmt.execute(params![
+            root.local.to_string_lossy(),
+            root.remote,
+            path,
+            baseline
+        ])?;
+    }
+    tx.execute(
+        "INSERT OR REPLACE INTO settings VALUES ('baseline', ?1)",
+        [initialized],
+    )?;
+    Ok(())
 }
 
 impl KnownFolderState {
@@ -80,12 +120,28 @@ impl KnownFolderState {
         if let Some(initialized) = initialized {
             state.baseline_initialized = initialized;
             let conn = state.storage.as_ref().unwrap();
+            state.scan_errors = conn
+                .prepare("SELECT source,remote,path,baseline_ns FROM scan_errors")?
+                .query_map([], |row| {
+                    let root = KnownFolderRoot {
+                        local: row.get::<_, String>(0)?.into(),
+                        remote: row.get(1)?,
+                    };
+                    #[cfg(unix)]
+                    let path = <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(
+                        row.get(2)?,
+                    );
+                    #[cfg(not(unix))]
+                    let path: String = row.get(2)?;
+                    Ok(((root, path.into()), row.get(3)?))
+                })?
+                .collect::<Result<_, _>>()?;
             state.files = conn
-                .prepare("SELECT local,remote,size,modified,nanos FROM files")?
+                .prepare("SELECT local,remote,size,modified,nanos,change_stamp FROM files")?
                 .query_map([], read_snapshot)?
                 .collect::<Result<_, _>>()?;
             state.pending = conn
-                .prepare("SELECT local,remote,size,modified,nanos FROM pending")?
+                .prepare("SELECT local,remote,size,modified,nanos,change_stamp FROM pending")?
                 .query_map([], read_snapshot)?
                 .collect::<Result<_, _>>()?;
         } else {
@@ -130,21 +186,8 @@ impl KnownFolderState {
             state.files.entry((local, target)).or_insert(snapshot);
             changed = true;
         }
-        // Defer second-only precision migration for disconnected mappings.
-        // Never read the metadata of a retired source to upgrade its signature.
-        for ((local, remote), snapshot) in &mut state.files {
-            if snapshot.modified_nanos == UNKNOWN_NANOS
-                && let Some(root) = matching_root(roots, Path::new(local), remote)
-                && let Ok(Some(metadata)) = source_metadata(root, Path::new(local))
-            {
-                let current = FileSnapshot::from_metadata(&metadata);
-                if (current.size, current.modified_unix) == (snapshot.size, snapshot.modified_unix)
-                {
-                    snapshot.modified_nanos = current.modified_nanos;
-                    changed = true;
-                }
-            }
-        }
+        // Fill in missing precision and change stamps on the first actual
+        // scan of a ready mapping. Opening the database never walks old paths.
         if changed {
             state.save(data_dir)?;
         }
@@ -158,8 +201,11 @@ impl KnownFolderState {
         let tx = self.storage.as_mut().unwrap().transaction()?;
         tx.execute_batch("DELETE FROM files; DELETE FROM pending;")?;
         for (statement, snapshots) in [
-            ("INSERT INTO files VALUES (?1,?2,?3,?4,?5)", &self.files),
-            ("INSERT INTO pending VALUES (?1,?2,?3,?4,?5)", &self.pending),
+            ("INSERT INTO files VALUES (?1,?2,?3,?4,?5,?6)", &self.files),
+            (
+                "INSERT INTO pending VALUES (?1,?2,?3,?4,?5,?6)",
+                &self.pending,
+            ),
         ] {
             let mut stmt = tx.prepare(statement)?;
             for ((local, remote), file) in snapshots {
@@ -168,15 +214,49 @@ impl KnownFolderState {
                     remote,
                     file.size,
                     file.modified_unix,
-                    file.modified_nanos
+                    file.modified_nanos,
+                    file.change_stamp
                 ])?;
             }
         }
-        tx.execute(
-            "INSERT OR REPLACE INTO settings VALUES ('baseline', ?1)",
-            [self.baseline_initialized],
-        )?;
+        save_scan_errors(&tx, &self.scan_errors, self.baseline_initialized)?;
         tx.commit()?;
+        self.scan_errors_changed = false;
+        self.adopted.clear();
+        Ok(())
+    }
+
+    // A failed subtree or a migrated snapshot must not turn every event into
+    // a full rewrite of the successful history and outstanding uploads.
+    pub(super) fn save_scan_progress(&mut self, data_dir: &Path) -> anyhow::Result<()> {
+        if !self.scan_errors_changed && self.adopted.is_empty() {
+            return Ok(());
+        }
+        let Some(storage) = &mut self.storage else {
+            return self.save(data_dir);
+        };
+        let tx = storage.transaction()?;
+        if self.scan_errors_changed {
+            save_scan_errors(&tx, &self.scan_errors, self.baseline_initialized)?;
+        }
+        {
+            let mut stmt = tx.prepare("INSERT OR REPLACE INTO files VALUES (?1,?2,?3,?4,?5,?6)")?;
+            for key in &self.adopted {
+                if let Some(file) = self.files.get(key) {
+                    stmt.execute(params![
+                        key.0,
+                        key.1,
+                        file.size,
+                        file.modified_unix,
+                        file.modified_nanos,
+                        file.change_stamp
+                    ])?;
+                }
+            }
+        }
+        tx.commit()?;
+        self.scan_errors_changed = false;
+        self.adopted.clear();
         Ok(())
     }
 
@@ -191,14 +271,15 @@ impl KnownFolderState {
         let tx = self.storage.as_mut().unwrap().transaction()?;
         {
             let mut stmt =
-                tx.prepare("INSERT OR REPLACE INTO pending VALUES (?1, ?2, ?3, ?4, ?5)")?;
+                tx.prepare("INSERT OR REPLACE INTO pending VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?;
             for job in jobs {
                 stmt.execute(params![
                     job.local_path.to_string_lossy(),
                     job.remote_path,
                     job.snapshot.size,
                     job.snapshot.modified_unix,
-                    job.snapshot.modified_nanos
+                    job.snapshot.modified_nanos,
+                    job.snapshot.change_stamp
                 ])?;
             }
         }
@@ -220,13 +301,14 @@ impl KnownFolderState {
             .ok_or_else(|| anyhow::anyhow!("upload was not persisted"))?
             .transaction()?;
         tx.execute(
-            "INSERT OR REPLACE INTO files VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT OR REPLACE INTO files VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 key.0,
                 key.1,
                 snapshot.size,
                 snapshot.modified_unix,
-                snapshot.modified_nanos
+                snapshot.modified_nanos,
+                snapshot.change_stamp
             ],
         )?;
         tx.execute(

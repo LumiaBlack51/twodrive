@@ -12,6 +12,9 @@ const LIMIT: usize = 100_000;
 
 pub(super) struct Observations {
     db: Connection,
+    // Only protects reads already in flight in this process. Advance under
+    // the same mutex as the confirmed mutation, even if its flush must retry.
+    pub(super) generation: u64,
     committed: HashMap<String, Version>,
     // Keep exact first versions on an I/O error. A later lookup must retry
     // this batch before accepting any new observations or authorizing a write.
@@ -84,6 +87,7 @@ impl Observations {
             .collect::<rusqlite::Result<_>>()?;
         Ok(Self {
             db,
+            generation: 0,
             committed,
             pending: HashMap::new(),
         })
@@ -117,6 +121,7 @@ impl Observations {
         &mut self,
         changes: impl IntoIterator<Item = (String, Option<Version>)>,
     ) -> anyhow::Result<()> {
+        self.generation = self.generation.wrapping_add(1);
         self.pending.extend(changes);
         self.flush()
     }

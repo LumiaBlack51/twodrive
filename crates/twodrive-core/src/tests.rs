@@ -369,6 +369,81 @@ fn atomic_save_into_a_renamed_file_keeps_the_pending_cloud_move() {
 
 #[test]
 fn retired_remote_versions_wait_for_references_and_file_locks_across_restart() {
+    check_retired_version(|db| {
+        db.upsert_metadata(&MetadataEntry::new_file("cloud", "/file", 5, 2, "new-etag"))
+            .unwrap();
+    });
+}
+
+#[test]
+fn retired_cache_follows_replacement_even_with_unchanged_size_and_etag() {
+    check_retired_version(|db| {
+        add_file(db, "new-id", "/file");
+        assert!(db.get_by_remote_id("cloud").unwrap().is_none());
+    });
+}
+
+#[test]
+fn retired_cache_follows_delta_deletion_before_recreation() {
+    check_retired_version(|db| {
+        let record = db.get_by_path("/file").unwrap().unwrap();
+        db.apply_delta_deletion(&record).unwrap();
+        assert!(db.get_by_path("/file").unwrap().is_none());
+        add_file(db, "new-id", "/file");
+    });
+}
+
+#[test]
+fn retired_cache_skips_suspect_bytes_and_protects_same_path_uploads() {
+    let test = TestDatabase::new("suspect-cache");
+    let cache = test.root.join("suspect");
+    fs::write(&cache, b"unexpected size").unwrap();
+    add_file(&test.db, "first", "/file");
+    test.db.mark_cached("first", &cache).unwrap();
+    add_file(&test.db, "second", "/file");
+    assert_eq!(test.db.prune_retired_cache(&test.root).unwrap(), 0);
+    assert!(cache.exists());
+    fs::write(&cache, b"held").unwrap();
+    test.db.mark_cached("second", &cache).unwrap();
+    let conn = Connection::open(test.db.path()).unwrap();
+    conn.execute(
+        "UPDATE files SET upload_path=path, upload_cache_path=cache_path",
+        [],
+    )
+    .unwrap();
+    add_file(&test.db, "third", "/file");
+    assert!(test.db.get_by_remote_id("second").unwrap().is_some());
+    assert_eq!(test.db.prune_retired_cache(&test.root).unwrap(), 0);
+    assert_eq!(fs::read(&cache).unwrap(), b"held");
+}
+
+#[test]
+fn retired_cache_insert_failure_rolls_back_removal() {
+    let test = TestDatabase::new("retirement-rollback");
+    let cache = test.root.join("old");
+    fs::write(&cache, b"old!").unwrap();
+    add_file(&test.db, "cloud", "/file");
+    test.db.mark_cached("cloud", &cache).unwrap();
+    let conn = Connection::open(test.db.path()).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER deny_retirement BEFORE INSERT ON retired_cache
+        BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+    )
+    .unwrap();
+    let record = test.db.get_by_path("/file").unwrap().unwrap();
+    assert!(test.db.apply_delta_deletion(&record).is_err());
+    assert!(
+        test.db
+            .upsert_metadata(&MetadataEntry::new_file("new", "/file", 4, 2, "new"))
+            .is_err()
+    );
+    assert_eq!(
+        test.db.get_by_path("/file").unwrap().unwrap().cache_path,
+        Some(cache)
+    );
+}
+
+fn check_retired_version(detach: impl FnOnce(&Database)) {
     let test = TestDatabase::new("retired-cache");
     let cache_dir = test.root.join("cache");
     fs::create_dir(&cache_dir).unwrap();
@@ -380,9 +455,7 @@ fn retired_remote_versions_wait_for_references_and_file_locks_across_restart() {
     test.db.mark_cached("cloud", &old).unwrap();
     let guard = fs::File::open(&old).unwrap();
     guard.lock_shared().unwrap();
-    test.db
-        .upsert_metadata(&MetadataEntry::new_file("cloud", "/file", 5, 2, "new-etag"))
-        .unwrap();
+    detach(&test.db);
     assert!(
         test.db
             .get_by_path("/file")
@@ -397,7 +470,7 @@ fn retired_remote_versions_wait_for_references_and_file_locks_across_restart() {
     drop(guard);
     let conn = Connection::open(test.db.path()).unwrap();
     conn.execute(
-        "UPDATE files SET upload_cache_path=?1 WHERE remote_id='cloud'",
+        "UPDATE files SET upload_cache_path=?1 WHERE path='/file'",
         [&old.to_string_lossy()],
     )
     .unwrap();

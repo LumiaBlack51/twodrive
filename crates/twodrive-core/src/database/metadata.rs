@@ -5,6 +5,22 @@ use std::path::Path;
 use crate::paths::{cloud_name, normalize_cloud_path, parent_cloud_path};
 use crate::{FileRecord, FileState, MetadataEntry, now_unix};
 
+// Call only for a detached, synced file in the transaction removing its
+// reference. Leave unexpected bytes for recovery, never scan the cache.
+pub(super) fn retire_clean_cache(
+    tx: &rusqlite::Transaction<'_>,
+    path: &Path,
+    size: u64,
+) -> anyhow::Result<()> {
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == size) {
+        tx.execute(
+            "INSERT OR IGNORE INTO retired_cache(cache_path) VALUES (?1)",
+            [path.to_string_lossy()],
+        )?;
+    }
+    Ok(())
+}
+
 impl Database {
     /// Publish the acknowledged recovery copy before retiring only the exact
     /// conflicted generation. A concurrent new save/move must remain pending.
@@ -262,6 +278,8 @@ impl Database {
                     WHERE path = ?1
                       AND remote_id <> ?2
                       AND (state IN ('local_only', 'writing', 'incomplete', 'dirty', 'uploading', 'conflict')
+                           OR upload_path IS NOT NULL OR upload_cache_path IS NOT NULL
+                           OR upload_target_id IS NOT NULL
                            OR pending_delta_delete_id = cloud_remote_id)
                 )
                 "#,
@@ -286,22 +304,29 @@ impl Database {
 
             // Detach and retire the old version atomically. Reclamation waits
             // for every durable reference and locked reader/upload to finish.
-            let obsolete = tx
-                .query_row(
-                    "SELECT cache_path, size FROM files WHERE remote_id = ?1 AND is_dir = 0
-                   AND cache_path IS NOT NULL AND state IN ('cached', 'pinned')
-                   AND (etag <> ?2 OR size <> ?3 OR is_dir <> ?4)",
-                    params![local_id, entry.etag, entry.size as i64, entry.is_dir as i64],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?)),
-                )
-                .optional()?;
-            if let Some((path, size)) = obsolete
-                && std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() == size)
             {
-                tx.execute(
-                    "INSERT OR IGNORE INTO retired_cache(cache_path) VALUES (?1)",
-                    params![path],
+                // An incoming move may both replace the destination and
+                // invalidate a previous body of its own. Retire both owners.
+                let mut stmt = tx.prepare(
+                    "SELECT cache_path, size FROM files
+                     WHERE is_dir = 0 AND cache_path IS NOT NULL AND state IN ('cached', 'pinned')
+                       AND ((remote_id = ?1 AND (etag <> ?2 OR size <> ?3 OR is_dir <> ?4))
+                         OR (path = ?5 AND remote_id <> ?1 AND cloud_remote_id IS NOT NULL))",
                 )?;
+                let obsolete = stmt.query_map(
+                    params![
+                        local_id,
+                        entry.etag,
+                        entry.size as i64,
+                        entry.is_dir as i64,
+                        entry.path
+                    ],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?)),
+                )?;
+                for row in obsolete {
+                    let (path, size) = row?;
+                    retire_clean_cache(&tx, Path::new(&path), size)?;
+                }
             }
             tx.execute(
                 "UPDATE files SET cache_path = NULL, cache_accessed_unix = NULL,

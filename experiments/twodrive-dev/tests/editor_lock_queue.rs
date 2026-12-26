@@ -355,3 +355,72 @@ fn background_cleanup_keeps_a_cloud_lock_changed_by_another_editor() {
             .any(|e| e.unwrap().path().extension().is_some_and(|v| v == "data"))
     );
 }
+
+#[test]
+fn failed_lock_blocks_only_its_path_and_cancelled_successors_drain_after_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let p = OpaqueProvider::default();
+    let spool = root.path().join("recovery");
+    let locks = spool.join("editor-locks");
+    let queue = locks.join("queue.json");
+    let jobs = || -> Vec<serde_json::Value> {
+        serde_json::from_slice(&std::fs::read(&queue).unwrap()).unwrap()
+    };
+    let start = || {
+        Bridge::start_writable_editor_locks(Backend::new(p.clone()), root.path(), &spool).unwrap()
+    };
+    let bridge = start();
+    let c = Client::builder().no_proxy().build().unwrap();
+    let lock = "/.~lock.book.xlsx%23";
+    let path = "/.~lock.book.xlsx#";
+    assert_eq!(call(&c, &bridge, Method::PUT, lock, "first").status(), 201);
+    wait(|| jobs()[0]["phase"] == "Uploaded");
+    let before = p.get_metadata_by_path(path).unwrap().unwrap();
+    let other = p
+        .upload_with_etag(path, b"external".to_vec(), Some(&before.etag))
+        .unwrap();
+    assert_eq!(call(&c, &bridge, Method::DELETE, lock, "").status(), 204);
+    wait(|| jobs()[0]["phase"] == "Failed");
+    let evidence = jobs().remove(0);
+    assert_eq!(call(&c, &bridge, Method::PUT, lock, "second").status(), 409);
+    assert_eq!(jobs().as_slice(), std::slice::from_ref(&evidence));
+    assert_eq!(
+        twodrive_dev::mount_write::recovery_status(&spool).unwrap()["files"],
+        1
+    );
+    assert_eq!(call(&c, &bridge, Method::DELETE, lock, "").status(), 409);
+    assert_eq!(call(&c, &bridge, Method::HEAD, lock, "").status(), 404);
+    let independent = "/.~lock.other.xlsx%23";
+    assert_eq!(
+        call(&c, &bridge, Method::PUT, independent, "third").status(),
+        201
+    );
+    wait(|| jobs()[1]["phase"] == "Uploaded");
+    assert_eq!(
+        call(&c, &bridge, Method::DELETE, independent, "").status(),
+        204
+    );
+    wait(|| jobs().len() == 1);
+    drop(bridge);
+
+    // Load a queue left by an older client which acknowledged a successor.
+    let mut old = evidence.clone();
+    old["phase"] = "Pending".into();
+    old["id"] = "legacy".into();
+    old["visible"] = true.into();
+    old["remote"] = serde_json::Value::Null;
+    std::fs::write(locks.join("legacy.data"), b"prior").unwrap();
+    std::fs::write(&queue, serde_json::to_vec(&[&evidence, &old]).unwrap()).unwrap();
+    let bridge = start();
+    assert_eq!(call(&c, &bridge, Method::DELETE, lock, "").status(), 204);
+    wait(|| !locks.join("legacy.data").exists() && jobs().len() == 1);
+    assert_eq!(call(&c, &bridge, Method::PUT, lock, "retry").status(), 409);
+    assert_eq!(p.download(&other.remote_id).unwrap(), b"external");
+    let data = locks.join(format!("{}.data", evidence["id"].as_str().unwrap()));
+    assert_eq!(std::fs::read(data).unwrap(), b"first");
+    assert_eq!(jobs(), [evidence]);
+    assert_eq!(
+        twodrive_dev::mount_write::recovery_status(&spool).unwrap()["editor_pending"],
+        1
+    );
+}

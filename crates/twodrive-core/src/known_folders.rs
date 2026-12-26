@@ -138,6 +138,35 @@ pub fn known_folder_diagnostics(
     config: &Config,
     paths: &AppPaths,
 ) -> anyhow::Result<Vec<KnownFolderDiagnostic>> {
+    let mut diagnostics = known_folder_sources(config, paths)?;
+    // Status may run before the first upload or against a pre-migration
+    // database. Never create or upgrade the state from a diagnostic command.
+    if let Ok(db) = rusqlite::Connection::open_with_flags(
+        paths.data_dir.join("known-folders-state.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ) && let Ok(mut stmt) =
+        db.prepare("SELECT count(*) FROM scan_errors WHERE source=?1 AND remote=?2")
+    {
+        for diagnostic in &mut diagnostics {
+            let params = rusqlite::params![diagnostic.local.to_string_lossy(), diagnostic.remote];
+            if let Ok(count) = stmt.query_row(params, |row| row.get::<_, usize>(0))
+                && count > 0
+            {
+                diagnostic.warnings.push(format!(
+                    "Incomplete scan ({count} paths awaiting retry). Check source permissions and the daemon log."
+                ));
+            }
+        }
+    }
+    Ok(diagnostics)
+}
+
+// The upload loop needs only the current source checks, not a second
+// connection to its own queue on each batch of events.
+pub fn known_folder_sources(
+    config: &Config,
+    paths: &AppPaths,
+) -> anyhow::Result<Vec<KnownFolderDiagnostic>> {
     let home = env::var_os("HOME")
         .map(PathBuf::from)
         .ok_or_else(|| anyhow::anyhow!("HOME is not set"))?;

@@ -1967,7 +1967,7 @@ fn editable_observations_write_only_first_versions() {
     for entry in &entries {
         writer.observe(entry).unwrap();
     }
-    writer.observe_many(&entries, || true).unwrap();
+    assert!(writer.observe_many(&entries, |_| true).unwrap());
     assert_eq!(writer.version_changes(), 256);
 }
 
