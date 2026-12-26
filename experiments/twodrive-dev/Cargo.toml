@@ -66,6 +66,7 @@ windows-sys = { version = "0.61", features = ["Wdk_Storage_FileSystem", "Wdk_Sys
 [target.'cfg(target_os = "linux")'.dependencies]
 twodrive-fs = { path = "../../crates/twodrive-fs", optional = true }
 fuser = { version = "0.15", default-features = false, optional = true }
+zbus = { version = "5", default-features = false, features = ["tokio"] }
 
 [dev-dependencies]
 tempfile = "3"

@@ -63,12 +63,7 @@ pub fn mount_supported(p: &Profile) -> bool {
 }
 #[cfg(not(windows))]
 pub fn uses_readonly_bridge(p: &Profile) -> bool {
-    descriptor(&p.kind)
-        .map(|d| {
-            d["capabilities"]["mount"] == true
-                && (d["mount_backend"] == "readonly_bridge" || !editable(p))
-        })
-        .unwrap_or(false)
+    p.kind == "peer" && !editable(p) && mount_supported(p)
 }
 pub fn prepare(p: &mut Profile, state: &twodrive_dev::state::State) -> anyhow::Result<()> {
     descriptor(&p.kind)?;
@@ -154,6 +149,32 @@ pub fn retain_secrets(p: &mut Profile, previous: Option<&Profile>, clear: bool) 
         p.options.clear();
     }
 }
+/// Compare the prepared fields because providers supply default roots and login paths.
+pub(super) fn same_profile_identity(p: &Profile, old: &Profile) -> anyhow::Result<bool> {
+    if old.id != p.id || old.kind != p.kind {
+        return Ok(false);
+    }
+    let d = descriptor(&p.kind)?;
+    Ok(d["identity_fields"].as_array().is_some_and(|fields| {
+        fields.iter().all(|f| {
+            f.as_str()
+                .is_some_and(|key| p.option(key) == old.option(key))
+        })
+    }))
+}
+
+/// Only save_backups may change the strategy. Called after matching identities.
+pub(super) fn retain_backup_strategy(p: &mut Profile, old: &Profile) -> anyhow::Result<()> {
+    let mode = old.option("backup_strategy");
+    let d = descriptor(&p.kind)?;
+    if d["capabilities"]["backup"] == true
+        && (mode == "replace"
+            || (mode == "versioned" && d["capabilities"]["versioned_backup"] == true))
+    {
+        p.options.insert("backup_strategy".into(), json!(mode));
+    }
+    Ok(())
+}
 pub fn public_profile(p: &Profile) -> Value {
     let mut value = json!({"id":p.id,"revision":p.revision,"name":p.name,"kind":p.kind,
         "writable":editable(p),"mount_path":p.mount_path,"network_route":p.network_route});
@@ -191,10 +212,22 @@ pub fn public_profile(p: &Profile) -> Value {
         }
         let mut capabilities = d["capabilities"].clone();
         if !editable(p) {
-            for key in ["upload", "mkdir", "rename", "delete", "backup"] {
+            for key in [
+                "upload",
+                "mkdir",
+                "rename",
+                "delete",
+                "backup",
+                "versioned_backup",
+            ] {
                 capabilities[key] = json!(false);
             }
         }
+        value["backup_strategy"] = json!(if p.option("backup_strategy") == "versioned" {
+            "versioned"
+        } else {
+            "replace"
+        });
         value["capabilities"] = capabilities;
     } else {
         value["provider_label"] = json!(&p.kind);
@@ -416,7 +449,8 @@ mod tests {
         assert_eq!(d["login_action"], "configure");
         assert_eq!(d["capabilities"]["upload"], true);
         assert_eq!(d["capabilities"]["conditional_upload"], false);
-        assert_eq!(d["capabilities"]["backup"], false);
+        assert_eq!(d["capabilities"]["backup"], true);
+        assert_eq!(d["capabilities"]["versioned_backup"], true);
         let dir = tempfile::tempdir().unwrap();
         let state = twodrive_dev::state::State::new(dir.path().join("state")).unwrap();
         let mut p: Profile = serde_json::from_value(json!({"id":"baidu-one","kind":"baidu","network_route":"system","app_key":"synthetic-key","secret_key":"synthetic-secret"})).unwrap();
@@ -452,7 +486,8 @@ mod tests {
             .expect("iCloud must be available through normal provider discovery");
         assert_eq!(d["capabilities"]["upload"], true);
         assert_eq!(d["capabilities"]["conditional_upload"], false);
-        assert_eq!(d["capabilities"]["backup"], false);
+        assert_eq!(d["capabilities"]["backup"], true);
+        assert_eq!(d["capabilities"]["versioned_backup"], true);
         let dir = tempfile::tempdir().unwrap();
         let state = twodrive_dev::state::State::new(dir.path().join("state")).unwrap();
         let mut p = Profile {

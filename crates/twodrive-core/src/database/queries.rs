@@ -8,7 +8,7 @@ const CACHE_STATUS_RECORDS_SQL: &str = r#"
     SELECT remote_id, path, parent_path, name, is_dir, size, modified_unix, etag, state, cache_path, cache_accessed_unix, pin_explicit, pin_origin_remote_id, pin_inheritance_blocked, cloud_remote_id, local_mode
     FROM files
     WHERE cache_path IS NOT NULL
-       OR state IN ('writing', 'dirty', 'uploading', 'conflict', 'error')
+       OR state IN ('writing', 'incomplete', 'dirty', 'uploading', 'conflict', 'error')
     ORDER BY path
 "#;
 
@@ -75,21 +75,23 @@ impl Database {
 
     pub fn list_descendants(&self, path: &str) -> anyhow::Result<Vec<FileRecord>> {
         let normalized = normalize_cloud_path(path);
+        // Bound the BINARY path index to the exact slash-delimited prefix.
+        // The root's prefix is "/" itself, but the root is not its own child.
+        let stem = normalized.trim_end_matches('/');
         let conn = self.connect()?;
         let mut stmt = conn.prepare(
             r#"
             SELECT remote_id, path, parent_path, name, is_dir, size, modified_unix, etag, state, cache_path, cache_accessed_unix, pin_explicit, pin_origin_remote_id, pin_inheritance_blocked, cloud_remote_id, local_mode
             FROM files
-            WHERE (
-                ?1 = '/' AND path <> '/' AND substr(path, 1, 1) = '/'
-            ) OR (
-                ?1 <> '/' AND substr(path, 1, length(?1) + 1) = ?1 || '/'
-            )
+            WHERE path >= ?1 AND path < ?2 AND path <> '/'
             ORDER BY path
             "#,
         )?;
         let records = stmt
-            .query_map(params![normalized], row_to_record)?
+            .query_map(
+                params![format!("{stem}/"), format!("{stem}0")],
+                row_to_record,
+            )?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(records)
     }
@@ -158,6 +160,27 @@ mod cache_status_tests {
     use super::*;
 
     #[test]
+    fn cache_status_reads_committed_data_while_a_writer_holds_the_database() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let db = Database::new(temp.path().join("mount.sqlite3"));
+        db.init()?;
+        db.queue_remote_delete("retained", "/committed")?;
+        let mut writer = db.connect()?;
+        let transaction =
+            writer.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        transaction.execute("UPDATE pending_deletes SET path = '/uncommitted'", [])?;
+
+        let status = Database::for_cache_status(db.path());
+        assert_eq!(status.pending_deletes()?[0].path, "/committed");
+        assert!(status.pending_metadata_operations()?.is_empty());
+        assert!(status.cache_status_records()?.is_empty());
+        transaction.rollback()?;
+        assert!(status.queue_remote_delete("display", "/display").is_err());
+        assert_eq!(db.pending_deletes()?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
     fn cache_status_retains_cached_content_and_every_pending_state() -> anyhow::Result<()> {
         let temp = tempfile::tempdir()?;
         let db = Database::new(temp.path().join("mount.sqlite3"));
@@ -170,6 +193,7 @@ mod cache_status_tests {
             ("hydrating", "hydrating", false),
             ("hydrating_cached", "hydrating", true),
             ("writing", "writing", false),
+            ("incomplete", "incomplete", false),
             ("dirty", "dirty", false),
             ("uploading", "uploading", false),
             ("conflict", "conflict", false),
@@ -193,13 +217,14 @@ mod cache_status_tests {
                 "dirty",
                 "error",
                 "hydrating_cached",
+                "incomplete",
                 "pinned",
                 "uploading",
                 "writing"
             ]
         );
         // The new display filter must not change the full recovery inventory.
-        assert_eq!(db.all_records()?.len(), 10);
+        assert_eq!(db.all_records()?.len(), 11);
         Ok(())
     }
 
@@ -216,7 +241,7 @@ mod cache_status_tests {
         assert!(
             details
                 .iter()
-                .any(|detail| detail.contains("idx_files_cache_status")),
+                .any(|detail| detail.contains("idx_files_cache_status_v2")),
             "{details:?}"
         );
         Ok(())

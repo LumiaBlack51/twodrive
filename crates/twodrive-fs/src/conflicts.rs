@@ -62,8 +62,13 @@ pub(crate) fn preserve_conflict_copy<B: CloudBackend>(
     let winner = latest_original
         .as_ref()
         .filter(|_| original.cloud_remote_id.is_some());
-    if !db.complete_conflict_upload(original, &conflict, cache_path, winner)?
-        && confirmed
+    if !db.complete_conflict_upload_with_identity(
+        original,
+        &conflict,
+        cache_path,
+        winner,
+        |old, new| backend.same_file_identity(old, new),
+    )? && confirmed
         && !db.complete_deleted_upload(&original.metadata.remote_id, &conflict)?
     {
         db.queue_remote_delete(&conflict.remote_id, &conflict_path)?;

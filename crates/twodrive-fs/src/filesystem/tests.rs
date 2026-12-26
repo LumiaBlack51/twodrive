@@ -2987,3 +2987,324 @@ fn atomic_replacement_without_old_handles_must_not_leak_superseded_cache() {
         "superseded cache has no handles or database reference, but replacement and prune both leave it behind"
     );
 }
+
+#[derive(Clone)]
+struct ShallowBackend {
+    inner: Arc<MockBackend>,
+    listed: Arc<AtomicUsize>,
+    downloads: Arc<AtomicUsize>,
+    slow: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    started: Sender<()>,
+}
+impl CloudBackend for ShallowBackend {
+    fn uses_directory_metadata(&self) -> bool {
+        true
+    }
+    fn directory_metadata(&self, path: &str) -> anyhow::Result<Vec<MetadataEntry>> {
+        self.listed.fetch_add(1, Ordering::SeqCst);
+        if path.starts_with("/slow-") {
+            let _ = self.started.send(());
+            let (lock, wake) = &*self.slow;
+            let guard = lock.lock().unwrap();
+            let (guard, timeout) = wake
+                .wait_timeout_while(guard, Duration::from_secs(10), |ready| !*ready)
+                .unwrap();
+            anyhow::ensure!(
+                *guard && !timeout.timed_out(),
+                "synthetic directory timed out"
+            );
+        }
+        Ok(self
+            .inner
+            .list_all()?
+            .into_iter()
+            .filter(|m| m.parent_path == path)
+            .collect())
+    }
+    fn list_all(&self) -> anyhow::Result<Vec<MetadataEntry>> {
+        anyhow::bail!("recursive metadata must never run")
+    }
+    fn get_metadata(&self, id: &str) -> anyhow::Result<Option<MetadataEntry>> {
+        self.inner.get_metadata(id)
+    }
+    fn get_metadata_by_path(&self, path: &str) -> anyhow::Result<Option<MetadataEntry>> {
+        self.inner.get_metadata_by_path(path)
+    }
+    fn download(&self, id: &str) -> anyhow::Result<Vec<u8>> {
+        self.downloads.fetch_add(1, Ordering::SeqCst);
+        self.inner.download(id)
+    }
+    fn upload(&self, path: &str, bytes: Vec<u8>) -> anyhow::Result<MetadataEntry> {
+        self.inner.upload(path, bytes)
+    }
+    fn create_folder(&self, path: &str) -> anyhow::Result<MetadataEntry> {
+        self.inner.create_folder(path)
+    }
+    fn rename(&self, id: &str, to: &str) -> anyhow::Result<MetadataEntry> {
+        self.inner.rename(id, to)
+    }
+    fn delete(&self, id: &str) -> anyhow::Result<()> {
+        self.inner.delete(id)
+    }
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3; uses an isolated temporary mount"]
+fn sleep_preparation_releases_cold_directory_requests() {
+    let root = test_root("sleep-directory");
+    let mount = root.join("mount");
+    fs::create_dir_all(&mount).unwrap();
+    let db = Database::new(root.join("db.sqlite3"));
+    db.init().unwrap();
+    let inner = Arc::new(MockBackend::new());
+    for name in ["/slow-lookup", "/slow-open"] {
+        db.upsert_metadata(&inner.create_folder(name).unwrap())
+            .unwrap();
+    }
+    inner
+        .upload("/slow-lookup/file.txt", b"metadata only".to_vec())
+        .unwrap();
+    let (started, waiting) = mpsc::channel();
+    let backend = ShallowBackend {
+        inner,
+        listed: Arc::default(),
+        downloads: Arc::default(),
+        slow: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
+        started,
+    };
+    let requests = crate::DirectoryRequests::default();
+    let filesystem = TwoDriveFs::new(db, root.join("cache"), backend.clone())
+        .unwrap()
+        .with_directory_requests(requests.clone());
+    let session = fuser::spawn_mount2(filesystem, &mount, &[]).unwrap();
+
+    let (done, finished) = mpsc::channel();
+    let lookup = mount.join("slow-lookup/file.txt");
+    let opening = mount.join("slow-open");
+    let lookup_worker = {
+        let (done, path) = (done.clone(), lookup.clone());
+        thread::spawn(move || done.send(fs::metadata(path).map(|_| ())).unwrap())
+    };
+    let open_worker = {
+        let path = opening.clone();
+        thread::spawn(move || done.send(fs::read_dir(path).map(|_| ())).unwrap())
+    };
+    for _ in 0..2 {
+        waiting.recv_timeout(Duration::from_secs(3)).unwrap();
+    }
+    assert!(requests.prepare_for_sleep() >= 2);
+    for _ in 0..2 {
+        let result = finished.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EAGAIN));
+    }
+    lookup_worker.join().unwrap();
+    open_worker.join().unwrap();
+    assert_eq!(
+        fs::metadata(&lookup).unwrap_err().raw_os_error(),
+        Some(libc::EAGAIN)
+    );
+    assert_eq!(
+        fs::read_dir(&opening).unwrap_err().raw_os_error(),
+        Some(libc::EAGAIN)
+    );
+    assert_eq!(requests.prepare_for_sleep(), 0);
+
+    requests.resume();
+    let (allowed, wake) = &*backend.slow;
+    *allowed.lock().unwrap() = true;
+    wake.notify_all();
+    assert!(fs::metadata(lookup).unwrap().is_file());
+    assert_eq!(fs::read_dir(opening).unwrap().count(), 0);
+    session.join();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+#[ignore = "requires isolated /dev/fuse, fusermount3 and gio"]
+fn shallow_mount_is_lazy_cache_aware_and_reads_while_metadata_is_stalled() {
+    let root = test_root("shallow-native");
+    let mount = root.join("mount");
+    fs::create_dir_all(&mount).unwrap();
+    let db = Database::new(root.join("db.sqlite3"));
+    db.init().unwrap();
+    let inner = Arc::new(MockBackend::new());
+    let cached = inner
+        .upload("/cached.part.09", b"cached data".to_vec())
+        .unwrap();
+    let cold = inner
+        .upload("/cold.part.09", b"cold data".to_vec())
+        .unwrap();
+    for i in 0..4 {
+        inner.create_folder(&format!("/slow-{i}")).unwrap();
+    }
+    let cache = root.join("cached-content");
+    fs::write(&cache, b"cached data").unwrap();
+    db.upsert_metadata(&cached).unwrap();
+    db.mark_cached(&cached.remote_id, &cache).unwrap();
+    let (started, receive) = mpsc::channel();
+    let backend = ShallowBackend {
+        inner,
+        listed: Arc::default(),
+        downloads: Arc::default(),
+        slow: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
+        started,
+    };
+    assert_eq!(sync_delta_metadata(&db, &backend).unwrap(), 0);
+    let filesystem = TwoDriveFs::new(db.clone(), root.join("cache"), backend.clone()).unwrap();
+    let session = fuser::spawn_mount2(filesystem, &mount, &[]).unwrap();
+    let result = Command::new("gio")
+        .args(["list", "-a", "standard::*,access::*"])
+        .arg(&mount)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(
+        backend.downloads.load(Ordering::SeqCst),
+        0,
+        "metadata must use local cached bytes without hydrating cold files"
+    );
+    assert!(
+        db.get_by_path(&cold.path)
+            .unwrap()
+            .unwrap()
+            .cache_path
+            .is_none()
+    );
+    let pending: Vec<_> = (0..4)
+        .map(|i| {
+            let path = mount.join(format!("slow-{i}"));
+            thread::spawn(move || fs::read_dir(path).map(|d| d.count()))
+        })
+        .collect();
+    for _ in 0..4 {
+        receive.recv_timeout(Duration::from_secs(3)).unwrap();
+    }
+    let at = Instant::now();
+    assert_eq!(
+        fs::read(mount.join("cached.part.09")).unwrap(),
+        b"cached data"
+    );
+    assert!(
+        at.elapsed() < Duration::from_secs(1),
+        "metadata stalled the dispatcher"
+    );
+    // GIO must still sniff fully local content. ENODATA for all GIO opens would
+    // make this query lose its text/plain MIME type.
+    let info = Command::new("gio")
+        .args(["info", "-a", "standard::content-type"])
+        .arg(mount.join("cached.part.09"))
+        .output()
+        .unwrap();
+    assert!(info.status.success());
+    assert!(String::from_utf8_lossy(&info.stdout).contains("text/plain"));
+    assert_eq!(backend.downloads.load(Ordering::SeqCst), 0);
+    let at = Instant::now();
+    assert_eq!(fs::read(mount.join("cold.part.09")).unwrap(), b"cold data");
+    assert!(
+        at.elapsed() < Duration::from_secs(1),
+        "all metadata workers blocked content hydration"
+    );
+    assert_eq!(backend.downloads.load(Ordering::SeqCst), 1);
+    {
+        let (lock, wake) = &*backend.slow;
+        *lock.lock().unwrap() = true;
+        wake.notify_all();
+    }
+    for worker in pending {
+        worker.join().unwrap().unwrap();
+    }
+    assert_eq!(fs::read(mount.join("cold.part.09")).unwrap(), b"cold data");
+    assert_eq!(backend.downloads.load(Ordering::SeqCst), 1);
+    let unmount = Command::new("fusermount3")
+        .args(["-u", "--"])
+        .arg(&mount)
+        .output()
+        .unwrap();
+    assert!(unmount.status.success());
+    session.join();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn restart_after_writing_does_not_require_same_path_move() -> anyhow::Result<()> {
+    struct StrictMoves(MockBackend);
+    impl CloudBackend for StrictMoves {
+        fn uses_directory_metadata(&self) -> bool {
+            true
+        }
+        fn list_all(&self) -> anyhow::Result<Vec<MetadataEntry>> {
+            self.0.list_all()
+        }
+        fn download(&self, id: &str) -> anyhow::Result<Vec<u8>> {
+            self.0.download(id)
+        }
+        fn upload(&self, path: &str, content: Vec<u8>) -> anyhow::Result<MetadataEntry> {
+            self.0.upload(path, content)
+        }
+        fn create_folder(&self, path: &str) -> anyhow::Result<MetadataEntry> {
+            self.0.create_folder(path)
+        }
+        fn rename(&self, id: &str, path: &str) -> anyhow::Result<MetadataEntry> {
+            anyhow::ensure!(
+                self.get_metadata_by_path(path)?.is_none(),
+                "destination already exists"
+            );
+            self.0.rename(id, path)
+        }
+        fn delete(&self, id: &str) -> anyhow::Result<()> {
+            self.0.delete(id)
+        }
+    }
+    let t = TestFs::new("review-restart");
+    let db = &t.fs.db;
+    let backend = StrictMoves(MockBackend::new());
+    let cache = t.root.join("local");
+    let id = "local-upload-review-restart";
+    fs::write(&cache, b"A")?;
+    db.create_local_file(id, "/example", &cache)?;
+    db.mark_dirty_with_size(id, 1)?;
+    assert_eq!(recover_dirty_uploads(db, &backend)?, 1);
+    assert!(db.begin_cached_write(&db.get_by_path("/example")?.unwrap())?);
+    fs::write(&cache, b"new")?;
+    recover_interrupted_writes(db)?;
+    assert!(db.pending_metadata_operations()?.is_empty());
+    // Simulate the durable move left by the old recovery code.
+    db.move_subtree_and_queue(id, "/example")?;
+    assert_eq!(db.pending_metadata_operations()?.len(), 1);
+    for _ in 0..2 {
+        recover_pending_metadata_operations(db, &backend)?;
+        recover_dirty_uploads(db, &backend)?;
+    }
+    assert_eq!(fs::read(&cache)?, b"new");
+    assert!(
+        db.pending_metadata_operations()?.is_empty(),
+        "same-path move is stuck"
+    );
+    let current = backend.get_metadata_by_path("/example")?.unwrap();
+    assert_eq!(backend.download(&current.remote_id)?, b"new");
+
+    // A real interrupted rename still has to move the cloud object.
+    assert!(db.begin_cached_write(&db.get_by_path("/example")?.unwrap())?);
+    db.move_subtree_and_queue(id, "/renamed")?;
+    recover_interrupted_writes(db)?;
+    assert_eq!(recover_pending_metadata_operations(db, &backend)?, 1);
+    assert!(backend.get_metadata_by_path("/example")?.is_none());
+    assert!(backend.get_metadata_by_path("/renamed")?.is_some());
+
+    // A new version at that destination must not satisfy a stale move.
+    db.move_subtree_and_queue(id, "/renamed")?;
+    let before = db.get_by_path("/renamed")?.unwrap();
+    backend.upload("/renamed", b"external".to_vec())?;
+    assert_eq!(recover_pending_metadata_operations(db, &backend)?, 0);
+    assert_eq!(db.pending_metadata_operations()?.len(), 1);
+    assert_eq!(
+        db.get_by_path("/renamed")?.unwrap().metadata.etag,
+        before.metadata.etag
+    );
+    assert_eq!(fs::read(cache)?, b"new");
+    Ok(())
+}

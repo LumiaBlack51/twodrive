@@ -1,4 +1,4 @@
-//! Owned account mount: Linux FUSE or Windows WinFsp over the Provider bridge.
+//! Windows WinFsp and Linux read-only peer mounts over the Provider bridge.
 use super::*;
 use std::path::Component;
 #[cfg(windows)]
@@ -110,6 +110,8 @@ fn validate_target(path: &Path, private: &Path, protected: &[PathBuf]) -> anyhow
     Ok(())
 }
 pub(super) fn start(app: &App, p: &Profile, cancel: &AtomicBool) -> anyhow::Result<Process> {
+    #[cfg(target_os = "linux")]
+    require_linux_bridge_profile(p)?;
     ensure!(installed(), "{}", missing_driver());
     rclone_drive::binary()?;
     validate_target(
@@ -313,6 +315,15 @@ fn start_component(
     Ok((component, control))
 }
 
+#[cfg(target_os = "linux")]
+fn require_linux_bridge_profile(p: &Profile) -> anyhow::Result<()> {
+    ensure!(
+        providers::uses_readonly_bridge(p),
+        "Linux 挂载桥只支持只读设备连接"
+    );
+    Ok(())
+}
+
 const MOUNT_POLL: Duration = Duration::from_millis(200);
 
 fn unmount_ready(
@@ -344,6 +355,8 @@ fn unmount_ready(
 }
 
 pub(super) fn worker(app: &App, p: &Profile) -> anyhow::Result<()> {
+    #[cfg(target_os = "linux")]
+    require_linux_bridge_profile(p)?;
     lifecycle("worker-start");
     #[cfg(target_os = "linux")]
     install_worker_termination_handler()?;
@@ -361,15 +374,20 @@ pub(super) fn worker(app: &App, p: &Profile) -> anyhow::Result<()> {
     } else {
         "linux-readonly"
     }))?;
-    #[cfg(target_os = "linux")]
-    let _target = LinuxTarget::prepare(&p.mount_path)?;
     let _lock = cache.run_lock()?;
     let writable = backend.manual_upload_supported();
+    #[cfg(target_os = "linux")]
+    ensure!(!writable, "Linux 挂载桥不能获得写入权限");
     let persistent = State::new(account_cache(app, p, &binding).join("vfs"))?;
     let recovery = account_cache(app, p, &binding).join("write-recovery");
     if writable && dirty_cache(&persistent.dir)? == 0 {
         twodrive_dev::mount_write::reset_clean_observations(&recovery)?;
     }
+    #[cfg(target_os = "linux")]
+    let _target = LinuxTarget::prepare(&p.mount_path)?;
+    #[cfg(target_os = "linux")]
+    let bridge = Bridge::start(backend, &cache.dir)?;
+    #[cfg(windows)]
     let bridge = if matches!(p.kind.as_str(), "icloud" | "baidu") {
         Bridge::start_indexed(
             backend,
@@ -413,16 +431,7 @@ pub(super) fn worker(app: &App, p: &Profile) -> anyhow::Result<()> {
     );
     std::io::stdout().flush()?;
     lifecycle("worker-ready");
-    let (send, receive) = mpsc::channel();
-    thread::spawn(move || {
-        for line in std::io::stdin().lock().lines() {
-            lifecycle("worker-input-line");
-            if line.is_ok_and(|line| line == "unmount") && send.send(()).is_err() {
-                return;
-            }
-        }
-        let _ = send.send(()); // Parent pipe closed: never leave a native mount.
-    });
+    let receive = unmount_requests();
     let mut unmount_requested = false;
     let mut sample = Instant::now() - Duration::from_secs(2);
     let mut last_write_status = (0, false);
@@ -492,6 +501,20 @@ pub(super) fn worker(app: &App, p: &Profile) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn unmount_requests() -> mpsc::Receiver<()> {
+    let (send, receive) = mpsc::channel();
+    thread::spawn(move || {
+        for line in std::io::stdin().lock().lines() {
+            lifecycle("worker-input-line");
+            if line.is_ok_and(|line| line == "unmount") && send.send(()).is_err() {
+                return;
+            }
+        }
+        let _ = send.send(()); // Parent pipe closed.
+    });
+    receive
+}
+
 #[cfg(target_os = "linux")]
 static WORKER_TERMINATING: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "linux")]
@@ -558,9 +581,9 @@ fn account_cache(app: &App, p: &Profile, binding: &str) -> PathBuf {
 }
 /// Inspect only our private metadata, including dirty files whose handles have
 /// not closed yet. RC upload queues alone do not include those open editors.
-fn dirty_cache(root: &Path) -> anyhow::Result<u64> {
+pub(super) fn dirty_cache(root: &Path) -> anyhow::Result<u64> {
     let meta = root.join("vfsMeta");
-    if !meta.exists() {
+    if !meta.try_exists()? {
         return Ok(0);
     }
     let mut stack = vec![meta];
@@ -614,13 +637,44 @@ fn sampled_write_status(previous: (u64, bool), reply: anyhow::Result<Value>) -> 
         Err(_) => (previous.0, previous.1, true),
     }
 }
+#[cfg(target_os = "linux")]
+fn pending_vfs_writes(mount: &Path, account: &Path) -> anyhow::Result<u64> {
+    Ok(dirty_cache(&account.join("vfs"))? + dirty_cache(&mount.join("linux-readonly/vfs"))?)
+}
+
 pub(super) fn cache_status(app: &App, p: &Profile) -> anyhow::Result<Value> {
-    let binding = app
-        .saved_session(p)
-        .and_then(|v| v["binding"].as_str().map(str::to_owned))
+    profile_cache_status(app, p, CacheRequest::Status)
+}
+
+pub(super) fn profile_cache_status(
+    app: &App,
+    p: &Profile,
+    request: CacheRequest,
+) -> anyhow::Result<Value> {
+    // A profile edit invalidates the login revision, not its unsent bytes.
+    // Inspect only the last binding for this profile, never use it to log in,
+    // mount, clear files or attribute activity to a newly connected account.
+    let session =
+        if matches!(request, CacheRequest::Inspect) && !app.online(&p.id) && p.kind != "smb" {
+            let name = format!("session-{}.json", p.id);
+            if app.state.dir.join(&name).try_exists()? {
+                let last: Value = app.state.read(&name)?;
+                (last["kind"] == p.kind).then_some(last)
+            } else {
+                None
+            }
+        } else {
+            app.saved_session(p)
+        };
+    let binding = session
+        .as_ref()
+        .and_then(|v| v["binding"].as_str())
         .unwrap_or_default();
-    let root = account_cache(app, p, &binding);
+    let root = account_cache(app, p, binding);
     let vfs = root.join("vfs");
+    #[cfg(target_os = "linux")]
+    let pending = pending_vfs_writes(&app.mount_state(p), &root)?;
+    #[cfg(windows)]
     let pending = dirty_cache(&vfs)?;
     let report: Value = fs::read(vfs.join("status.json"))
         .ok()
@@ -871,5 +925,115 @@ mod tests {
         let options = control.call("options/get", json!({})).unwrap();
         assert_eq!(options["vfs"]["ReadOnly"], true);
         let _ = control.call("core/quit", json!({}));
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn ensure_native_migration(mount: &Path, binding: &str) -> anyhow::Result<()> {
+    let account = twodrive_dev::mount_write::account_cache(mount, binding);
+    ensure!(
+        pending_vfs_writes(mount, &account)? == 0,
+        "旧挂载缓存仍有未上传内容，请先用原版本完成同步；迁移未开始"
+    );
+    let recovery = twodrive_dev::mount_write::recovery_status(&account.join("write-recovery"))?;
+    ensure!(
+        recovery["files"].as_u64() == Some(0) && recovery["editor_pending"].as_u64() == Some(0),
+        "旧挂载仍有编辑恢复内容，请先恢复；迁移未开始"
+    );
+    Ok(())
+}
+#[cfg(all(test, target_os = "linux"))]
+mod migration_tests {
+    use super::*;
+
+    #[test]
+    fn linux_bridge_only_accepts_supported_read_only_connections() {
+        for kind in [
+            "baidu", "icloud", "onedrive", "google", "dav", "smb", "peer",
+        ] {
+            for writable in [false, true] {
+                let profile = Profile {
+                    kind: kind.into(),
+                    writable,
+                    ..Default::default()
+                };
+                let expects_bridge = kind == "peer" && !writable;
+                assert_eq!(providers::uses_readonly_bridge(&profile), expects_bridge);
+            }
+        }
+    }
+
+    #[test]
+    fn linux_cloud_mounts_cannot_start_the_old_bridge_directly() {
+        let root = tempfile::tempdir().unwrap();
+        let state = State::new(root.path().join("state")).unwrap();
+        let app = App {
+            args: Args {
+                tdlink_server: false,
+                state: state.dir.clone(),
+                peer_bin: PathBuf::new(),
+                launcher: PathBuf::new(),
+                mount_worker: None,
+                backup_worker: None,
+                native_local_fixture_root: None,
+            },
+            state,
+            config: Config::default(),
+            connected: None,
+            backend: None,
+            gateway: None,
+            mounted: None,
+            backup: None,
+            network: Arc::default(),
+            inactive: HashMap::new(),
+            jobs: HashMap::new(),
+            native_fixture: local_files::NativeFixture::default(),
+            native_runtime: cfapi_runtime::Runtime::default(),
+        };
+        for kind in ["baidu", "icloud"] {
+            let profile = Profile {
+                kind: kind.into(),
+                mount_path: root.path().join("must-not-create/mount"),
+                ..Default::default()
+            };
+            for result in [
+                start(&app, &profile, &AtomicBool::new(false)).map(drop),
+                worker(&app, &profile),
+            ] {
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "Linux 挂载桥只支持只读设备连接"
+                );
+            }
+            assert!(!profile.mount_path.parent().unwrap().exists());
+        }
+    }
+
+    #[test]
+    fn migration_refuses_dirty_metadata_and_editor_recovery_without_removing_either() {
+        let root = tempfile::tempdir().unwrap();
+        let mount = root.path();
+        let binding = "fixture-account";
+        let account = twodrive_dev::mount_write::account_cache(mount, binding);
+        fs::create_dir_all(account.join("vfs/vfsMeta/namespace")).unwrap();
+        let dirty = account.join("vfs/vfsMeta/namespace/file");
+        fs::write(&dirty, b"{\"Dirty\":true}").unwrap();
+        assert!(ensure_native_migration(mount, binding).is_err());
+        assert_eq!(fs::read(&dirty).unwrap(), b"{\"Dirty\":true}");
+        fs::write(&dirty, b"{\"Dirty\":false}").unwrap();
+        assert!(ensure_native_migration(mount, binding).is_ok());
+        assert_eq!(fs::read(&dirty).unwrap(), b"{\"Dirty\":false}");
+        let legacy = mount.join("linux-readonly/vfs/vfsMeta/namespace");
+        fs::create_dir_all(&legacy).unwrap();
+        let legacy_dirty = legacy.join("file");
+        fs::write(&legacy_dirty, b"{\"Dirty\":true}").unwrap();
+        assert!(ensure_native_migration(mount, binding).is_err());
+        assert_eq!(fs::read(&legacy_dirty).unwrap(), b"{\"Dirty\":true}");
+        fs::write(&legacy_dirty, b"{\"Dirty\":false}").unwrap();
+        fs::create_dir_all(account.join("write-recovery")).unwrap();
+        let edited = account.join("write-recovery/edit.content");
+        fs::write(&edited, b"unsynchronized").unwrap();
+        assert!(ensure_native_migration(mount, binding).is_err());
+        assert_eq!(fs::read(edited).unwrap(), b"unsynchronized");
     }
 }

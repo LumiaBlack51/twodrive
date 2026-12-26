@@ -7,6 +7,31 @@ use crate::paths::normalize_cloud_path;
 use crate::{FileRecord, FileState, now_unix};
 
 impl Database {
+    /// Count from one committed snapshot. Do not reopen SQLite per ID, sort
+    /// the queue, or allocate every operation for the desktop's numeric badge.
+    /// Keep validation equivalent to the worker's decoder: a malformed row
+    /// must still make the cache unavailable rather than look synchronized.
+    pub fn pending_metadata_count(&self) -> anyhow::Result<usize> {
+        let conn = self.connect()?;
+        let mut stmt = conn
+            .prepare("SELECT local_id, kind, path, queued_unix FROM pending_metadata_operations")?;
+        let mut rows = stmt.query([])?;
+        let mut count = 0;
+        while let Some(row) = rows.next()? {
+            row.get_ref(0)?.as_str()?;
+            let kind = row.get_ref(1)?.as_str()?;
+            if kind != crate::PendingMetadataKind::CreateFolder.as_str()
+                && kind != crate::PendingMetadataKind::Move.as_str()
+            {
+                return Err(rusqlite::Error::InvalidQuery.into());
+            }
+            row.get_ref(2)?.as_str()?;
+            row.get_ref(3)?.as_i64()?;
+            count += 1;
+        }
+        Ok(count)
+    }
+
     /// A later sync or close only confirms the bytes that did reach the cache.
     /// Bind the failure to this cache, never to an open but replaced inode.
     pub fn mark_incomplete_write(
@@ -975,6 +1000,53 @@ fn is_mount_trash_path(path: &str) -> bool {
         return false;
     };
     !uid.is_empty() && uid.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+#[cfg(test)]
+mod metadata_count_tests {
+    use super::*;
+
+    #[test]
+    fn pending_metadata_count_sees_only_committed_changes_and_rejects_bad_rows()
+    -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let db = Database::new(temp.path().join("mount.sqlite3"));
+        db.init()?;
+        let display = Database::for_cache_status(db.path());
+        let mut writer = db.connect()?;
+        assert_eq!(display.pending_metadata_count()?, 0);
+        writer.execute_batch(
+            "INSERT INTO pending_metadata_operations(local_id, kind, path, queued_unix)
+                VALUES ('a', 'move', '/new', 8), ('b', 'create_folder', '/folder', 2);",
+        )?;
+        let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM pending_metadata_operations WHERE local_id='a'",
+            [],
+        )?;
+        assert_eq!(display.pending_metadata_count()?, 2);
+        assert_eq!(display.pending_metadata_operations()?.len(), 2);
+        tx.commit()?;
+        assert_eq!(display.pending_metadata_count()?, 1);
+        for invalid in [
+            "kind='unknown'",
+            "path=CAST(x'ff' AS TEXT)",
+            "queued_unix='bad'",
+        ] {
+            let tx = writer.transaction()?;
+            tx.execute(
+                &format!("UPDATE pending_metadata_operations SET {invalid}"),
+                [],
+            )?;
+            assert!(db.pending_metadata_operations().is_ok());
+            tx.commit()?;
+            assert!(display.pending_metadata_count().is_err());
+            assert!(display.pending_metadata_operations().is_err());
+            writer.execute("UPDATE pending_metadata_operations SET kind='create_folder', path='/folder', queued_unix=2", [])?;
+        }
+        assert_eq!(display.pending_metadata_count()?, 1);
+        Ok(())
+    }
 }
 
 #[cfg(test)]

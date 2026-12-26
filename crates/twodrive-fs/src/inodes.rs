@@ -1,6 +1,7 @@
 use fuser::{FileAttr, FileType};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use twodrive_core::{FileRecord, MetadataEntry, normalize_cloud_path};
 
@@ -13,9 +14,27 @@ struct References {
     handles: u64,
 }
 
+// A cold lookup must give the kernel a number before the dispatcher runs
+// again. Overlapping lookups and directory snapshots share that number,
+// but only for the same parent and remote identity.
+#[derive(Debug)]
+pub(crate) struct LookupReservation {
+    pub(crate) ino: u64,
+    pub(crate) parent: u64,
+    remote_id: OnceLock<String>,
+}
+
+impl LookupReservation {
+    pub(crate) fn claim(&self, remote_id: &str) -> bool {
+        self.remote_id.get_or_init(|| remote_id.to_owned()) == remote_id
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct InodeTable {
-    pub(crate) next_ino: u64,
+    next_ino: u64,
+    reservations: HashMap<String, Weak<LookupReservation>>,
+    pub(crate) revision: u64,
     pub(crate) path_by_ino: HashMap<u64, String>,
     pub(crate) ino_by_path: HashMap<String, u64>,
     pub(crate) record_by_ino: HashMap<u64, FileRecord>,
@@ -30,6 +49,8 @@ impl InodeTable {
     pub(crate) fn new(records: &[FileRecord]) -> Self {
         let mut table = Self {
             next_ino: ROOT_INO + 1,
+            reservations: HashMap::new(),
+            revision: 0,
             path_by_ino: HashMap::from([(ROOT_INO, "/".to_string())]),
             ino_by_path: HashMap::from([("/".to_string(), ROOT_INO)]),
             record_by_ino: HashMap::new(),
@@ -123,6 +144,26 @@ impl InodeTable {
         self.record_by_ino.get(&ino)
     }
 
+    pub(crate) fn reserve_lookup(&mut self, parent: u64, path: &str) -> Arc<LookupReservation> {
+        // Failed lookups and requests cancelled for sleep never send an
+        // event. Their weak entries are pruned before the next reservation.
+        self.reservations.retain(|_, slot| slot.strong_count() != 0);
+        if let Some(slot) = self.reservations.get(path).and_then(Weak::upgrade)
+            && slot.parent == parent
+        {
+            return slot;
+        }
+        let slot = Arc::new(LookupReservation {
+            ino: self.next_ino,
+            parent,
+            remote_id: OnceLock::new(),
+        });
+        self.next_ino += 1;
+        self.reservations
+            .insert(path.to_owned(), Arc::downgrade(&slot));
+        slot
+    }
+
     pub(crate) fn insert_or_update(&mut self, record: FileRecord) -> u64 {
         let ino = self
             .ino_for_path(&record.metadata.path)
@@ -132,12 +173,38 @@ impl InodeTable {
                     .is_some_and(|cached| cached.metadata.remote_id == record.metadata.remote_id)
             })
             .unwrap_or_else(|| {
+                if let Some(slot) = self
+                    .reservations
+                    .get(&record.metadata.path)
+                    .and_then(Weak::upgrade)
+                    && self.path_for_ino(slot.parent) == Some(record.metadata.parent_path.as_str())
+                    && slot.claim(&record.metadata.remote_id)
+                {
+                    return slot.ino;
+                }
                 let ino = self.next_ino;
                 self.next_ino += 1;
                 ino
             });
         self.bind(ino, record);
         ino
+    }
+
+    pub(crate) fn bind_reserved_lookup(&mut self, slot: &LookupReservation, record: FileRecord) {
+        let path = &record.metadata.path;
+        if self
+            .reservations
+            .get(path)
+            .and_then(Weak::upgrade)
+            .is_some_and(|pending| pending.ino == slot.ino)
+        {
+            self.bind(slot.ino, record);
+        }
+        // A concurrent snapshot may have bound this number already. Never
+        // reattach it after replacement or overwrite a writer's current size.
+        if self.parent_by_ino.contains_key(&slot.ino) {
+            self.remember_lookup(slot.ino);
+        }
     }
 
     pub(crate) fn replace_ino_record(&mut self, ino: u64, record: FileRecord) {
@@ -150,6 +217,8 @@ impl InodeTable {
 
     fn bind(&mut self, ino: u64, record: FileRecord) {
         let path = &record.metadata.path;
+        self.reservations.remove(path);
+        self.revision = self.revision.wrapping_add(1);
         if let Some(&old) = self.ino_by_path.get(path)
             && old != ino
         {
@@ -196,6 +265,7 @@ impl InodeTable {
             let Some(parent) = self.parent_by_ino.remove(&ino) else {
                 continue;
             };
+            self.revision = self.revision.wrapping_add(1);
             if let Some(children) = self.children_by_parent_ino.get_mut(&parent) {
                 children.remove(&ino);
             }

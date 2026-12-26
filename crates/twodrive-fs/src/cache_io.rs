@@ -1,3 +1,4 @@
+use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -66,16 +67,20 @@ pub(crate) fn download_cache_path(
 }
 
 pub(crate) fn sanitize_cache_name(remote_id: &str) -> String {
-    remote_id
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
-                ch
-            } else {
-                '_'
-            }
-        })
-        .collect()
+    // Snapshot IDs can include an entire encoded cloud path. Reserve room
+    // for generation and staging suffixes and never alias two escaped IDs.
+    // Existing cache paths remain authoritative in SQLite.
+    if !remote_id.is_empty()
+        && remote_id.len() <= 128
+        && remote_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        remote_id.to_owned()
+    } else {
+        // '~' cannot occur in a legacy sanitized name or a pass-through ID.
+        format!("~{:x}", Sha256::digest(remote_id.as_bytes()))
+    }
 }
 
 #[cfg(unix)]
@@ -94,4 +99,22 @@ pub(crate) fn unique_suffix() -> String {
         .map(|duration| duration.as_nanos())
         .unwrap_or(0);
     format!("{nanos}-{}", std::process::id())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_keys_fit_long_snapshots_and_keep_generations_distinct() {
+        let path = |id: &str, generation| download_cache_path(Path::new(""), id, generation);
+        let long = "a".repeat(1024);
+        let key = path(&long, i64::MAX);
+        assert!(key.with_extension("tmp").as_os_str().len() <= 255);
+        assert_ne!(key, path(&long, 0));
+        assert_ne!(key, path(&format!("{long}b"), i64::MAX));
+        assert_ne!(path("a/b", 1), path("a_b", 1));
+        assert_ne!(path("a:b", 1), path("a/b", 1));
+        assert_eq!(path("local-123_x", 1), Path::new("local-123_x-download-1"));
+    }
 }

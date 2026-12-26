@@ -8,6 +8,12 @@ pub trait CloudBackend: Send + Sync + 'static {
         crate::onedrive::is_conflict_error(error)
     }
 
+    /// Compare identities locally, without I/O. A versioned snapshot can change
+    /// only if the provider can prove both IDs refer to the same bound file.
+    fn same_file_identity(&self, previous: &str, current: &str) -> bool {
+        previous == current
+    }
+
     /// A missing data endpoint can require reconciliation of a bound upload.
     /// Authentication failures must not be mistaken for remote deletions.
     fn is_not_found_error(&self, error: &anyhow::Error) -> bool {
@@ -17,6 +23,15 @@ pub trait CloudBackend: Send + Sync + 'static {
                 failure.status == 404
                     && failure.operation == crate::diagnostics::RequestOperation::Graph
             })
+    }
+
+    /// Providers without a reliable delta feed refresh complete shallow directories.
+    /// A failed or partial listing must return Err, never a deletion snapshot.
+    fn uses_directory_metadata(&self) -> bool {
+        false
+    }
+    fn directory_metadata(&self, _path: &str) -> anyhow::Result<Vec<MetadataEntry>> {
+        anyhow::bail!("shallow directory metadata unavailable")
     }
 
     fn list_all(&self) -> anyhow::Result<Vec<MetadataEntry>>;

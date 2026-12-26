@@ -5,6 +5,65 @@ use std::path::Path;
 use crate::paths::{cloud_name, normalize_cloud_path, parent_cloud_path};
 use crate::{FileRecord, FileState, MetadataEntry, now_unix};
 
+// With files.path's BINARY collation, '/' is immediately followed by '0'.
+// This half-open range covers descendants only, including literal %, _ and
+// non-ASCII names. Keep the sparse operation queue outermost in the last
+// check, so an empty queue never walks the full files index for each child.
+const SUBTREE_PROTECTED: &str = "
+    SELECT EXISTS(SELECT 1 FROM files f WHERE
+        (f.path=?1 OR (f.path>=?1||'/' AND f.path<?1||'0'))
+        AND (f.state IN ('local_only','writing','incomplete','dirty','uploading','conflict','error')
+            OR f.upload_path IS NOT NULL OR f.upload_cache_path IS NOT NULL
+            OR f.upload_target_id IS NOT NULL OR f.pending_delta_delete_id = f.cloud_remote_id
+            OR EXISTS(SELECT 1 FROM pending_metadata_operations op WHERE op.local_id=f.remote_id)))
+    OR EXISTS(SELECT 1 FROM pending_deletes d WHERE d.path=?1 OR substr(d.path,1,length(?1)+1)=?1||'/')
+    OR EXISTS(SELECT 1 FROM pending_metadata_operations op CROSS JOIN files f ON f.remote_id=op.local_id
+        WHERE ?1=f.path OR substr(?1,1,length(f.path)+1)=f.path||'/')";
+
+// A shallow listing can prune a whole subtree. Fence every request that was
+// issued before publication, including those for the file's ancestors. Do not
+// mark the directory as fetched or prevent a later genuine removal.
+fn supersede_pending_listings(tx: &rusqlite::Transaction<'_>, path: &str) -> anyhow::Result<()> {
+    let mut parent = parent_cloud_path(path);
+    loop {
+        tx.execute(
+            "INSERT INTO app_state(key,value)
+             SELECT ?1,value FROM app_state WHERE key=?2
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value
+             WHERE CAST(excluded.value AS INTEGER) > CAST(app_state.value AS INTEGER)",
+            params![
+                format!("directory-committed:{parent}"),
+                format!("directory-request:{parent}"),
+            ],
+        )?;
+        if parent == "/" {
+            return Ok(());
+        }
+        parent = parent_cloud_path(&parent);
+    }
+}
+
+/// A move can also invalidate requests inside the moved directory. Restrict
+/// the search to the exact key and its BINARY prefix range in the primary key.
+pub(super) fn supersede_namespace_listings(
+    tx: &rusqlite::Transaction<'_>,
+    path: &str,
+    directory: bool,
+) -> anyhow::Result<()> {
+    supersede_pending_listings(tx, path)?;
+    if directory {
+        tx.execute(
+            "INSERT INTO app_state(key,value)
+             SELECT 'directory-committed:' || substr(key,length('directory-request:')+1),value
+             FROM app_state WHERE key=?1 OR (key>=?1||'/' AND key<?1||'0')
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value
+             WHERE CAST(excluded.value AS INTEGER) > CAST(app_state.value AS INTEGER)",
+            [format!("directory-request:{path}")],
+        )?;
+    }
+    Ok(())
+}
+
 // Call only for a detached, synced file in the transaction removing its
 // reference. Leave unexpected bytes for recovery, never scan the cache.
 pub(super) fn retire_clean_cache(
@@ -41,6 +100,26 @@ impl Database {
         uploaded: &MetadataEntry,
         cache_path: &Path,
         winner: Option<&MetadataEntry>,
+    ) -> anyhow::Result<bool> {
+        self.complete_conflict_upload_with_identity(
+            original,
+            uploaded,
+            cache_path,
+            winner,
+            |old, new| old == new,
+        )
+    }
+
+    /// A snapshot provider may return a new opaque ID when looking up an
+    /// existing file by its stable identity. Verify it before updating the
+    /// original baseline. The identity check must be local and side-effect free.
+    pub fn complete_conflict_upload_with_identity(
+        &self,
+        original: &FileRecord,
+        uploaded: &MetadataEntry,
+        cache_path: &Path,
+        winner: Option<&MetadataEntry>,
+        same_file: impl FnOnce(&str, &str) -> bool,
     ) -> anyhow::Result<bool> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -101,7 +180,7 @@ impl Database {
             anyhow::ensure!(!current, "conflict cache has a second live owner");
             // This name now points at newer bytes. A cloud receipt must not
             // let pruning or deleting the copy remove another file's cache.
-            tx.execute(
+            let published = tx.execute(
                 "INSERT OR IGNORE INTO files(remote_id, cloud_remote_id, path, parent_path, name,
                     is_dir, size, modified_unix, etag, state, local_mode)
                  SELECT ?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8, 'online_only', ?9
@@ -110,6 +189,9 @@ impl Database {
                 params![copy_id, uploaded.remote_id, uploaded.path, uploaded.parent_path,
                     uploaded.name, uploaded.size as i64, uploaded.modified_unix, uploaded.etag, original.local_mode],
             )?;
+            if published == 1 {
+                supersede_pending_listings(&tx, &uploaded.path)?;
+            }
         } else if let Some(deleted_id) = copy_delete {
             // This is the COPY's deletion intent, not the original's. Never
             // recreate it or clear an unrelated newer upload on its tombstone.
@@ -163,6 +245,7 @@ impl Database {
                         uploaded.name,uploaded.size as i64,original.metadata.modified_unix,
                         uploaded.etag,cache_path.to_string_lossy(),now_unix(),original.local_mode])?;
                 anyhow::ensure!(published == 1, "recovery copy publication rejected");
+                supersede_pending_listings(&tx, &uploaded.path)?;
             }
             // A different observed version is opaque, not permission to roll it
             // back. Preserve its metadata/cache and retire only the acknowledged
@@ -171,15 +254,19 @@ impl Database {
         if current {
             if let Some(winner) = winner {
                 anyhow::ensure!(
-                    original.cloud_remote_id.as_deref() == Some(&winner.remote_id),
+                    !winner.is_dir
+                        && original
+                            .cloud_remote_id
+                            .as_deref()
+                            .is_some_and(|id| same_file(id, &winner.remote_id)),
                     "conflict winner identity changed"
                 );
                 let changed = tx.execute(
                     "UPDATE files SET state = CASE WHEN pin_explicit = 1 OR pin_origin_remote_id IS NOT NULL
                          THEN 'hydrating' ELSE 'online_only' END,
                          cache_path=NULL, cache_accessed_unix=NULL, download_generation=download_generation+1,
-                         size=?2, modified_unix=?3, etag=?4 WHERE remote_id=?1",
-                    params![original.metadata.remote_id, winner.size as i64, winner.modified_unix, winner.etag],
+                         size=?2, modified_unix=?3, etag=?4, cloud_remote_id=?5 WHERE remote_id=?1",
+                    params![original.metadata.remote_id, winner.size as i64, winner.modified_unix, winner.etag, winner.remote_id],
                 )?;
                 anyhow::ensure!(changed == 1, "conflict winner update rejected");
             } else {
@@ -215,21 +302,87 @@ impl Database {
     }
 
     pub fn upsert_metadata(&self, entry: &MetadataEntry) -> anyhow::Result<()> {
-        self.upsert_metadata_entries([entry], false)
+        self.upsert_metadata_entries([entry], false, None)
+            .map(|_| ())
     }
 
     pub fn upsert_metadata_batch<'a>(
         &self,
         entries: impl IntoIterator<Item = &'a MetadataEntry>,
     ) -> anyhow::Result<()> {
-        self.upsert_metadata_entries(entries, true)
+        self.upsert_metadata_entries(entries, true, None)
+            .map(|_| ())
+    }
+
+    pub fn has_directory_metadata(&self, path: &str) -> anyhow::Result<bool> {
+        let conn = self.connect()?;
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM app_state WHERE key=?1)",
+            params![format!("directory:{}", normalize_cloud_path(path))],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Reserve an ordered fetch generation before starting cloud IO. SQLite,
+    /// rather than an in-process gate, coordinates desktop and FUSE owners.
+    pub fn begin_directory_refresh(&self, path: &str) -> anyhow::Result<i64> {
+        let key = format!("directory-request:{}", normalize_cloud_path(path));
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let previous: Option<String> = tx
+            .query_row(
+                "SELECT value FROM app_state WHERE key=?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let generation = previous
+            .map(|v| v.parse::<i64>())
+            .transpose()?
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("directory generation exhausted"))?;
+        tx.execute(
+            "INSERT INTO app_state(key,value) VALUES(?1,?2)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![key, generation.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(generation)
+    }
+
+    /// Commit a complete shallow listing while preserving local work and tombstones.
+    pub fn reconcile_directory_metadata(
+        &self,
+        path: &str,
+        entries: &[MetadataEntry],
+        generation: i64,
+    ) -> anyhow::Result<bool> {
+        let path = normalize_cloud_path(path);
+        let mut paths = std::collections::HashSet::new();
+        let mut ids = std::collections::HashSet::new();
+        for entry in entries {
+            anyhow::ensure!(
+                entry.path != path
+                    && parent_cloud_path(&entry.path) == path
+                    && !entry.remote_id.is_empty()
+                    && entry.parent_path == path
+                    && entry.name == cloud_name(&entry.path)
+                    && normalize_cloud_path(&entry.path) == entry.path
+                    && paths.insert(entry.path.clone())
+                    && ids.insert(entry.remote_id.clone()),
+                "invalid or duplicate shallow directory entry"
+            );
+        }
+        self.upsert_metadata_entries(entries, true, Some((&path, &paths, generation)))
     }
 
     fn upsert_metadata_entries<'a>(
         &self,
         entries: impl IntoIterator<Item = &'a MetadataEntry>,
         block_new_pin_inheritance: bool,
-    ) -> anyhow::Result<()> {
+        directory: Option<(&str, &std::collections::HashSet<String>, i64)>,
+    ) -> anyhow::Result<bool> {
         // Keep identity resolution, local-generation protection and cache
         // invalidation in one writer transaction for both import paths.
         let _writer = self
@@ -238,6 +391,24 @@ impl Database {
             .map_err(|_| anyhow::anyhow!("metadata write lock is poisoned"))?;
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some((parent, _, generation)) = directory {
+            anyhow::ensure!(generation > 0, "invalid directory generation");
+            let committed: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM app_state WHERE key=?1",
+                    params![format!("directory-committed:{parent}")],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if committed
+                .map(|v| v.parse::<i64>())
+                .transpose()?
+                .unwrap_or(0)
+                >= generation
+            {
+                return Ok(false);
+            }
+        }
         for entry in entries {
             let pending_delete = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM pending_deletes WHERE remote_id = ?1 OR cloud_remote_id = ?1 OR path = ?2 OR upload_path = ?2 OR uploaded_path = ?2)",
@@ -254,8 +425,19 @@ impl Database {
                     params![entry.remote_id],
                     |row| row.get::<_, String>(0),
                 )
-                .optional()?
-                .unwrap_or_else(|| entry.remote_id.clone());
+                .optional()?;
+            let local_id = match local_id {
+                Some(id) => id,
+                None if directory.is_some() => tx
+                    .query_row(
+                        "SELECT remote_id FROM files WHERE path=?1",
+                        params![entry.path],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()?
+                    .unwrap_or_else(|| entry.remote_id.clone()),
+                None => entry.remote_id.clone(),
+            };
             let pending_metadata = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM pending_metadata_operations op
                  JOIN files ancestor ON ancestor.remote_id = op.local_id
@@ -277,7 +459,7 @@ impl Database {
                     SELECT 1 FROM files
                     WHERE path = ?1
                       AND remote_id <> ?2
-                      AND (state IN ('local_only', 'writing', 'incomplete', 'dirty', 'uploading', 'conflict')
+                      AND (state IN ('local_only', 'writing', 'incomplete', 'dirty', 'uploading', 'conflict', 'error')
                            OR upload_path IS NOT NULL OR upload_cache_path IS NOT NULL
                            OR upload_target_id IS NOT NULL
                            OR pending_delta_delete_id = cloud_remote_id)
@@ -291,11 +473,13 @@ impl Database {
                 SELECT EXISTS(
                     SELECT 1 FROM files
                     WHERE remote_id = ?1
-                      AND (state IN ('local_only', 'writing', 'incomplete', 'dirty', 'uploading', 'conflict')
+                      AND (state IN ('local_only', 'writing', 'incomplete', 'dirty', 'uploading', 'conflict', 'error')
+                           OR (?2 AND (upload_path IS NOT NULL OR upload_cache_path IS NOT NULL
+                                      OR upload_target_id IS NOT NULL))
                            OR pending_delta_delete_id = cloud_remote_id)
                 )
                 "#,
-                params![local_id],
+                params![local_id, directory.is_some()],
                 |row| row.get::<_, bool>(0),
             )?;
             if protected_path || protected_id {
@@ -414,8 +598,50 @@ impl Database {
                 }
             }
         }
+        if let Some((parent, present, generation)) = directory {
+            tx.execute("INSERT INTO app_state(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![format!("directory:{parent}"), now_unix().to_string()])?;
+            tx.execute("INSERT INTO app_state(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![format!("directory-committed:{parent}"),generation.to_string()])?;
+            let children = {
+                let mut stmt =
+                    tx.prepare("SELECT remote_id, path FROM files WHERE parent_path=?1")?;
+                stmt.query_map(params![parent], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?
+            };
+            let mut protected = tx.prepare(SUBTREE_PROTECTED)?;
+            let mut retire = tx.prepare(
+                "SELECT cache_path, size FROM files
+                 WHERE (path=?1 OR (path>=?1||'/' AND path<?1||'0'))
+                   AND is_dir=0 AND cache_path IS NOT NULL AND state IN ('cached','pinned')",
+            )?;
+            let mut remove = tx.prepare(
+                "DELETE FROM files WHERE remote_id=?1 OR (path>=?2||'/' AND path<?2||'0')",
+            )?;
+            for (id, path) in children {
+                if present.contains(&path) {
+                    continue;
+                }
+                // Preserve the whole absent subtree if any local generation or
+                // durable namespace operation still needs it. SQL runs under
+                // the same writer transaction as metadata import.
+                if protected.query_row(params![path], |row| row.get::<_, bool>(0))? {
+                    continue;
+                }
+                for row in retire.query_map(params![path], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?))
+                })? {
+                    let (cache, size) = row?;
+                    retire_clean_cache(&tx, Path::new(&cache), size)?;
+                }
+                remove.execute(params![id, path])?;
+            }
+        }
         tx.commit()?;
-        self.recompute_pin_inheritance()
+        self.recompute_pin_inheritance()?;
+        Ok(true)
     }
 
     pub fn bind_cloud_identity(
@@ -442,6 +668,34 @@ impl Database {
         uploaded: &MetadataEntry,
         cache_path: &Path,
     ) -> anyhow::Result<FileRecord> {
+        self.commit_upload_receipt(local_id, requested_path, uploaded, cache_path, None)
+    }
+
+    /// Settle only the upload this worker claimed. A reopened file can have
+    /// newer local bytes while still depending on the same cloud baseline.
+    pub fn commit_claimed_upload(
+        &self,
+        original: &FileRecord,
+        uploaded: &MetadataEntry,
+        cache_path: &Path,
+    ) -> anyhow::Result<FileRecord> {
+        self.commit_upload_receipt(
+            &original.metadata.remote_id,
+            &original.metadata.path,
+            uploaded,
+            cache_path,
+            Some(original),
+        )
+    }
+
+    fn commit_upload_receipt(
+        &self,
+        local_id: &str,
+        requested_path: &str,
+        uploaded: &MetadataEntry,
+        cache_path: &Path,
+        original: Option<&FileRecord>,
+    ) -> anyhow::Result<FileRecord> {
         // Upload acknowledgement changes the cloud version, not the local
         // content's mtime. Readers such as Poppler reject saves if that mtime
         // changes after open. Matching delta echoes must preserve it as well.
@@ -454,13 +708,43 @@ impl Database {
                 params![local_id],
             )?
             .ok_or_else(|| anyhow::anyhow!("uploaded local item disappeared: {local_id}"))?;
+        let (has_claim, owns_claim): (bool, bool) = tx.query_row(
+            "SELECT upload_path IS NOT NULL,
+                upload_path IS ?2 AND upload_cache_path IS ?3 AND upload_target_id IS cloud_remote_id
+             FROM files WHERE remote_id=?1",
+            params![local_id, requested_path, cache_path.to_string_lossy()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if (has_claim && !owns_claim)
+            || original.is_some_and(|snapshot| {
+                !owns_claim
+                    || current.cloud_remote_id != snapshot.cloud_remote_id
+                    || current.metadata.etag != snapshot.metadata.etag
+                    || (current.state == FileState::Uploading
+                        && (current.metadata.size != snapshot.metadata.size
+                            || current.metadata.modified_unix != snapshot.metadata.modified_unix))
+            })
+        {
+            // Another operation owns the baseline or upload claim now.
+            return Ok(current);
+        }
+        // Snapshot-based adapters return a different opaque ID for the same
+        // object after a write. Advance the pair only for the exact target.
+        if current
+            .cloud_remote_id
+            .as_ref()
+            .is_some_and(|id| id != &uploaded.remote_id)
+            && (!owns_claim
+                || uploaded.path != requested_path
+                || uploaded.is_dir
+                || uploaded.etag.is_empty()
+                || current.metadata.etag.is_empty())
+        {
+            return Ok(current);
+        }
         let is_current_generation = current.metadata.path == normalize_cloud_path(requested_path)
             && current.state == FileState::Uploading
             && current.cache_path.as_deref() == Some(cache_path);
-        let cloud_identity_matches = current
-            .cloud_remote_id
-            .as_deref()
-            .is_none_or(|remote_id| remote_id == uploaded.remote_id);
         let needs_cloud_move = current.metadata.path != normalize_cloud_path(requested_path)
             && current.cloud_remote_id.is_none();
         if current.cloud_remote_id.is_none() {
@@ -500,11 +784,7 @@ impl Database {
             r#"
             UPDATE files
             SET upload_path = NULL, upload_target_id = NULL, upload_cache_path = NULL, upload_create_sha256 = NULL,
-                cloud_remote_id = CASE
-                    WHEN ?3 = 1 OR cloud_remote_id IS NULL THEN ?1
-                    ELSE cloud_remote_id
-                END,
-                etag = CASE WHEN ?9 = 1 THEN ?2 ELSE etag END,
+                cloud_remote_id = ?1, etag = ?2,
                 modified_unix = CASE WHEN ?3 = 1 THEN ?4 ELSE modified_unix END,
                 size = CASE WHEN ?3 = 1 THEN ?5 ELSE size END,
                 state = CASE
@@ -525,20 +805,24 @@ impl Database {
                 cache_path.to_string_lossy(),
                 now_unix(),
                 local_id,
-                cloud_identity_matches as i64,
             ],
         )?;
+        supersede_pending_listings(&tx, &current.metadata.path)?;
+        if current.metadata.path != requested_path {
+            supersede_pending_listings(&tx, requested_path)?;
+        }
         if needs_cloud_move {
             tx.execute(
                 r#"
-                INSERT INTO pending_metadata_operations(local_id, kind, path, queued_unix)
-                VALUES (?1, 'move', ?2, ?3)
+                INSERT INTO pending_metadata_operations(local_id, kind, path, queued_unix, source_path)
+                VALUES (?1, 'move', ?2, ?3, ?4)
                 ON CONFLICT(local_id) DO UPDATE SET
                     kind = 'move',
                     path = excluded.path,
+                    source_path = excluded.source_path,
                     queued_unix = excluded.queued_unix
                 "#,
-                params![local_id, current.metadata.path, now_unix()],
+                params![local_id, current.metadata.path, now_unix(), requested_path],
             )?;
         }
         tx.commit()?;

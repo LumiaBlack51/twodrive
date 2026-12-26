@@ -32,6 +32,9 @@ pub(crate) fn sync_delta_inner<B: CloudBackend>(
     check: &mut dyn FnMut() -> anyhow::Result<()>,
     #[cfg(test)] mut before_delete: impl FnMut() -> anyhow::Result<()>,
 ) -> anyhow::Result<usize> {
+    if backend.uses_directory_metadata() {
+        return Ok(0);
+    }
     let delta = backend.list_delta_checked(db.delta_link()?.as_deref(), check)?;
     // An interrupted write must not hold back unrelated delta pages. Retry
     // older notices independently, without a database lock across network I/O.

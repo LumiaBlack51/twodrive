@@ -508,12 +508,57 @@ impl FileContext {
         }
         let path = string(a, "path")?;
         match req.op.as_str() {
-            "list" => Ok(
-                json!({"path":path,"entries":self.backend.list_directory_checked(path, &mut || {
+            "list" => {
+                let database = self
+                    .state
+                    .dir
+                    .join(format!("mount-{}", self.profile.id))
+                    .join("mount.sqlite3");
+                let binding_file = database.parent().unwrap().join("binding.json");
+                let session: Value = self
+                    .state
+                    .read(&format!("session-{}.json", self.profile.id))
+                    .unwrap_or_default();
+                let owner: Value = fs::read(binding_file)
+                    .ok()
+                    .and_then(|b| serde_json::from_slice(&b).ok())
+                    .unwrap_or_default();
+                let db = (self.backend.uses_directory_metadata()
+                    && database.is_file()
+                    && session["binding"].is_string()
+                    && owner["provider"] == session["binding"])
+                    .then(|| Database::new(database));
+                if let Some(db) = &db
+                    && db.has_directory_metadata(path)?
+                {
+                    emit(
+                        out,
+                        json!({"id":req.id,"event":"directory_snapshot","profile":self.profile.id,
+                        "revision":self.profile.revision,"path":path,
+                        "entries":db.list_children(path)?.into_iter().map(|r|metadata(r.metadata)).collect::<Vec<_>>() }),
+                    );
+                }
+                let generation = db
+                    .as_ref()
+                    .map(|db| db.begin_directory_refresh(path))
+                    .transpose()?;
+                let mut entries = self.backend.list_directory_checked(path, &mut || {
                     ensure!(!cancel.load(Ordering::Relaxed), "目录刷新已取消");
                     Ok(())
-                })?.into_iter().map(metadata).collect::<Vec<_>>()}),
-            ),
+                })?;
+                if let (Some(db), Some(generation)) = (&db, generation)
+                    && !db.reconcile_directory_metadata(path, &entries, generation)?
+                {
+                    entries = db
+                        .list_children(path)?
+                        .into_iter()
+                        .map(|r| r.metadata)
+                        .collect();
+                }
+                Ok(
+                    json!({"path":path,"entries":entries.into_iter().map(metadata).collect::<Vec<_>>()}),
+                )
+            }
             "mkdir" => Ok(metadata(self.backend.create_folder(path)?)),
             "rename" => Ok(metadata(self.backend.rename_path(path, string(a, "to")?)?)),
             "delete" => {
@@ -807,5 +852,181 @@ mod tests {
         assert_eq!(fs::read(output).unwrap(), b"original-account");
         app.disconnect_profile("a").unwrap();
         assert!(app.online("b"));
+    }
+
+    fn review_call(app: &mut App, op: &str, args: Value) -> anyhow::Result<Value> {
+        app.handle(
+            &Request {
+                id: 1,
+                op: op.into(),
+                args,
+            },
+            Arc::default(),
+            &Arc::new(Mutex::new(std::io::stdout())),
+        )
+    }
+
+    #[test]
+    fn review_rename_connection_retains_versioned_backup() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut app = fixture(root.path());
+        for kind in ["baidu", "icloud"] {
+            let mut info = json!({
+                "kind": kind, "name": "Before", "id": kind,
+                "network_route": "system", "mount_path": root.path().join(kind)
+            });
+            review_call(&mut app, "save_profile", info.clone())?;
+            fs::create_dir_all(app.profile(kind)?.option(&format!("{kind}_state")))?;
+            let response = review_call(
+                &mut app,
+                "save_backups",
+                json!({"id":kind,"strategy":"versioned","folders":[]}),
+            )?;
+            assert_eq!(response["strategy"], "versioned");
+            info["name"] = json!("After");
+            review_call(&mut app, "save_profile", info.clone())?;
+            assert_eq!(app.profile(kind)?.name, "After");
+            app.config = app.state.read("profiles.json")?;
+            let backups = review_call(&mut app, "backups", json!({"id":kind}))?;
+            assert_eq!(backups["strategy"], "versioned", "{kind}");
+
+            // A generic profile edit cannot set the strategy or carry it to
+            // a different cloud root or private login directory.
+            info["backup_strategy"] = json!("replace");
+            review_call(&mut app, "save_profile", info.clone())?;
+            assert_eq!(app.profile(kind)?.option("backup_strategy"), "versioned");
+            if kind == "baidu" {
+                info["root_path"] = json!("/other");
+            } else {
+                info["icloud_state"] = json!(root.path().join("another-login"));
+            }
+            info["backup_strategy"] = json!("versioned");
+            review_call(&mut app, "save_profile", info)?;
+            assert!(app.profile(kind)?.option("backup_strategy").is_empty());
+        }
+        Ok(())
+    }
+
+    #[cfg(any(windows, all(target_os = "linux", feature = "mount")))]
+    #[test]
+    fn review_profile_edit_does_not_hide_unsent_data_or_reactivate_login() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut app = fixture(root.path());
+        let mut info = json!({
+            "kind":"baidu", "id":"edited", "name":"Before",
+            "network_route":"system", "mount_path":root.path().join("edited")
+        });
+        review_call(&mut app, "save_profile", info.clone())?;
+        let old = app.profile("edited")?;
+        let session = "session-edited.json";
+        let binding = "old-binding";
+        app.state.save(
+            session,
+            &json!({"kind":"baidu","revision":old.revision,"binding":binding}),
+        )?;
+        let account = twodrive_dev::mount_write::account_cache(&app.mount_state(&old), binding);
+        let dir = account.join("vfs/vfsMeta/namespace");
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("file"), br#"{"Dirty":true}"#)?;
+
+        // Reusing a profile ID must not strand the previous private cache.
+        for (field, value) in [("kind", "icloud"), ("root_path", "/other")] {
+            let mut changed = info.clone();
+            changed[field] = json!(value);
+            let error = review_call(&mut app, "save_profile", changed).unwrap_err();
+            assert!(error.to_string().contains("缓存"));
+            assert_eq!(app.profile("edited")?.revision, old.revision);
+        }
+        info["name"] = json!("After");
+        review_call(&mut app, "save_profile", info)?;
+        let edited = app.profile("edited")?;
+        assert_ne!(edited.revision, old.revision);
+        assert!(app.saved_session(&edited).is_none());
+        assert_eq!(app.cache_for(&edited, CacheRequest::Inspect)?["pending"], 1);
+        for op in ["remove_profile", "sign_out"] {
+            let error = review_call(&mut app, op, json!({"id":"edited"})).unwrap_err();
+            assert!(error.to_string().contains("缓存"));
+        }
+        assert!(app.saved_session(&app.profile("edited")?).is_none());
+
+        // A new identity has its own cache. Never scan all earlier identities.
+        app.state.save(
+            session,
+            &json!({"kind":"baidu","revision":edited.revision,"binding":"new-binding"}),
+        )?;
+        assert_eq!(app.cache_for(&edited, CacheRequest::Inspect)?["pending"], 0);
+        assert_eq!(fs::read(dir.join("file"))?, br#"{"Dirty":true}"#);
+        Ok(())
+    }
+
+    #[cfg(any(windows, all(target_os = "linux", feature = "mount")))]
+    #[test]
+    fn review_dirty_legacy_cache_blocks_profile_removal() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut app = fixture(root.path());
+        for kind in ["baidu", "icloud"] {
+            review_call(
+                &mut app,
+                "save_profile",
+                json!({
+                    "kind":kind, "id":kind, "name":"Review",
+                    "network_route":"system", "mount_path":root.path().join(kind)
+                }),
+            )?;
+            let p = app.profile(kind)?;
+            let binding = "fixture-account";
+            app.state.save(
+                &format!("session-{kind}.json"),
+                &json!({"kind":kind,"revision":p.revision,"binding":binding}),
+            )?;
+            let mount = app.mount_state(&p);
+            let account = twodrive_dev::mount_write::account_cache(&mount, binding);
+            let saved = fs::read(app.state.dir.join("profiles.json"))?;
+            let blocked = |app: &mut App| -> anyhow::Result<()> {
+                #[cfg(target_os = "linux")]
+                assert!(native_mount::ensure_native_migration(&mount, binding).is_err());
+                for op in ["remove_profile", "sign_out"] {
+                    let error = review_call(app, op, json!({"id":kind})).unwrap_err();
+                    assert!(error.to_string().contains("缓存"), "{kind} {op}: {error}");
+                    assert!(app.saved_session(&app.profile(kind)?).is_some());
+                    assert_eq!(fs::read(app.state.dir.join("profiles.json"))?, saved);
+                }
+                Ok(())
+            };
+            let database = mount.join("mount.sqlite3");
+            #[cfg(target_os = "linux")]
+            let old_vfs = mount.join("linux-readonly/vfs");
+            #[cfg(windows)]
+            let old_vfs = account.join("vfs");
+            for (with_db, vfs) in [(false, account.join("vfs")), (true, old_vfs)] {
+                if with_db {
+                    Database::new(database.clone()).init()?;
+                }
+                let dir = vfs.join("vfsMeta/namespace");
+                fs::create_dir_all(&dir)?;
+                let metadata = dir.join("file");
+                fs::write(&metadata, br#"{"Dirty":true}"#)?;
+                blocked(&mut app)?;
+                assert_eq!(app.cache(&p, false)?["pending"], 1);
+                assert_eq!(database.exists(), with_db);
+                assert_eq!(fs::read(&metadata)?, br#"{"Dirty":true}"#);
+                fs::write(&metadata, br#"{"Dirty":false}"#)?;
+            }
+            let recovery = account.join("write-recovery");
+            fs::create_dir_all(&recovery)?;
+            let edit = recovery.join("edit.content");
+            fs::write(&edit, b"unsynchronized")?;
+            blocked(&mut app)?;
+            assert_eq!(fs::read(&edit)?, b"unsynchronized");
+            fs::remove_file(edit)?;
+            let op = if kind == "baidu" {
+                "remove_profile"
+            } else {
+                "sign_out"
+            };
+            review_call(&mut app, op, json!({"id":kind}))?;
+            assert!(app.profile(kind).is_err());
+        }
+        Ok(())
     }
 }

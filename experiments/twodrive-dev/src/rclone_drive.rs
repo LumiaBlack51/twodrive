@@ -685,6 +685,32 @@ impl Provider for RcloneDrive {
     fn manual_upload_supported(&self) -> bool {
         self.writable
     }
+    fn recoverable_backup(&self) -> bool {
+        true
+    }
+    fn backup_replacement_requires_identity(&self) -> bool {
+        true
+    }
+    fn versioned_backup(&self) -> bool {
+        self.writable
+    }
+    fn upload_backup_version(
+        &self,
+        path: &str,
+        source: &Path,
+        progress: Progress,
+    ) -> anyhow::Result<()> {
+        self.put_backup_version(path, source, progress)
+    }
+    fn resume_manual_upload(
+        &self,
+        path: &str,
+        source: &Path,
+        version: Option<&str>,
+        progress: Progress,
+    ) -> anyhow::Result<Option<MetadataEntry>> {
+        self.resume_manual(path, source, version, progress)
+    }
     fn manual_upload(
         &self,
         path: &str,
@@ -739,8 +765,22 @@ impl Provider for RcloneDrive {
 }
 
 impl CloudBackend for RcloneDrive {
-    fn is_conflict_error(&self, _: &anyhow::Error) -> bool {
-        false
+    fn metadata_for_download(
+        &self,
+        _id: &str,
+        known: &MetadataEntry,
+    ) -> anyhow::Result<Option<MetadataEntry>> {
+        self.get_metadata_by_path(&known.path)
+    }
+    fn uses_directory_metadata(&self) -> bool {
+        true
+    }
+    fn directory_metadata(&self, path: &str) -> anyhow::Result<Vec<MetadataEntry>> {
+        Provider::list_directory(self, path)
+    }
+
+    fn is_conflict_error(&self, error: &anyhow::Error) -> bool {
+        error.is::<crate::provider_guard::VersionConflict>()
     }
     fn list_all(&self) -> anyhow::Result<Vec<MetadataEntry>> {
         let mut out = Vec::new();
@@ -1651,3 +1691,48 @@ mod tests {
 #[cfg(all(test, target_os = "linux"))]
 #[path = "rclone_drive/rename_tests.rs"]
 mod rename_tests;
+
+#[cfg(all(test, target_os = "linux", feature = "mount"))]
+#[test]
+fn icloud_snapshot_with_long_identity_hydrates_short_path() -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let (root, mut backend) = tests::fixture();
+    backend.binding = format!("icloud:{}:{}", "a".repeat(64), random_secret());
+    backend.state.save(
+        MANIFEST,
+        &Auth {
+            kind: "icloud".into(),
+            binding: backend.binding.clone(),
+            ready: true,
+        },
+    )?;
+    twodrive_core::private_file::write_secret(
+        &backend.state.dir.join(CONFIG),
+        &[HEADER, b"\nSYNTHETIC FIXTURE"].concat(),
+    )?;
+    let exe = root.path().join("synthetic-component");
+    fs::write(
+        &exe,
+        r#"#!/usr/bin/python3
+import sys
+if 'lsjson' in sys.argv:
+    print('[{"Name":"a","Path":"a","ID":"1","Size":1,"IsDir":false,"ModTime":"2026-11-26T00:00:00Z"}]')
+elif 'cat' in sys.argv:
+    sys.stdout.write("x")
+else:
+    sys.exit(1)
+"#,
+    )?;
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o700))?;
+    backend.exe = exe;
+    let db = twodrive_core::Database::new(root.path().join("review.sqlite3"));
+    db.init()?;
+    let generation = db.begin_directory_refresh("/")?;
+    let entries = backend.directory_metadata("/")?;
+    assert!(db.reconcile_directory_metadata("/", &entries, generation)?);
+    let record = db.get_by_path("/a")?.unwrap();
+    assert!(record.metadata.remote_id.len() > 255);
+    let cache = twodrive_fs::hydrate_record(&db, &root.path().join("cache"), &backend, &record)?;
+    assert_eq!(fs::read(cache)?, b"x");
+    Ok(())
+}

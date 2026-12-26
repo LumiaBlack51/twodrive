@@ -1,4 +1,5 @@
 use super::Database;
+use super::metadata::supersede_namespace_listings;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -220,17 +221,18 @@ impl Database {
         {
             tx.execute(
                 r#"
-                INSERT INTO pending_metadata_operations(local_id, kind, path, queued_unix)
-                VALUES (?1, 'move', ?2, ?3)
+                INSERT INTO pending_metadata_operations(local_id, kind, path, queued_unix, source_path)
+                VALUES (?1, 'move', ?2, ?3, ?4)
                 ON CONFLICT(local_id) DO UPDATE SET
                     kind = CASE
                         WHEN pending_metadata_operations.kind = 'create_folder' THEN 'create_folder'
                         ELSE 'move'
                     END,
                     path = excluded.path,
+                    source_path = COALESCE(pending_metadata_operations.source_path, excluded.source_path),
                     queued_unix = excluded.queued_unix
                 "#,
-                params![local_id, new_path, now_unix()],
+                params![local_id, new_path, now_unix(), old_path],
             )?;
         } else if record.metadata.is_dir {
             tx.execute(
@@ -495,6 +497,57 @@ impl Database {
             .collect()
     }
 
+    /// Retire an already satisfied move without updating the upload baseline.
+    /// The dirty file may have changed since the remote destination was read.
+    pub fn retire_verified_file_move(&self, record: &FileRecord) -> anyhow::Result<bool> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::supersede_move_listings(
+            &tx,
+            &record.metadata.remote_id,
+            &record.metadata.path,
+            false,
+        )?;
+        let changed = tx.execute(
+            "DELETE FROM pending_metadata_operations
+             WHERE local_id = ?1 AND kind = 'move' AND path = ?2
+               AND EXISTS (SELECT 1 FROM files WHERE remote_id = ?1 AND path = ?2
+                 AND cloud_remote_id = ?3 AND etag = ?4 AND etag <> ''
+                 AND is_dir = 0 AND state = 'dirty')",
+            params![
+                record.metadata.remote_id,
+                record.metadata.path,
+                record.cloud_remote_id,
+                record.metadata.etag
+            ],
+        )?;
+        if changed != 1 {
+            return Ok(false);
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    fn supersede_move_listings(
+        tx: &rusqlite::Transaction<'_>,
+        local_id: &str,
+        path: &str,
+        directory: bool,
+    ) -> anyhow::Result<()> {
+        let source = tx
+            .query_row(
+                "SELECT source_path FROM pending_metadata_operations WHERE local_id=?1",
+                [local_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
+        if let Some(source) = source.filter(|source| source != path) {
+            supersede_namespace_listings(tx, &source, directory)?;
+        }
+        supersede_namespace_listings(tx, path, directory)
+    }
+
     pub fn complete_metadata_operation(
         &self,
         local_id: &str,
@@ -511,6 +564,9 @@ impl Database {
             )
             .optional()?;
         let still_current = current_path.as_deref() == Some(&normalize_cloud_path(expected_path));
+        // Retiring the operation removes the pending-move guard. Reject old
+        // responses on both sides in the very same transaction.
+        Self::supersede_move_listings(&tx, local_id, &entry.path, entry.is_dir)?;
         tx.execute(
             "UPDATE files SET cloud_remote_id = ?1, etag = ?2, modified_unix = CASE WHEN is_dir = 1 THEN ?3 ELSE modified_unix END, state = CASE WHEN ?4 = 1 AND state = 'dirty' THEN 'cached' ELSE state END WHERE remote_id = ?5",
             params![
@@ -525,6 +581,14 @@ impl Database {
             tx.execute(
                 "DELETE FROM pending_metadata_operations WHERE local_id = ?1 AND path = ?2",
                 params![local_id, normalize_cloud_path(expected_path)],
+            )?;
+        } else {
+            // A second rename overtook the first one. The newly acknowledged
+            // location is the remote source of the remaining move.
+            tx.execute(
+                "UPDATE pending_metadata_operations SET source_path=?2
+                 WHERE local_id=?1 AND kind='move'",
+                params![local_id, entry.path],
             )?;
         }
         tx.commit()?;
@@ -796,19 +860,24 @@ impl Database {
     ) -> anyhow::Result<bool> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let cloud_id: Option<Option<String>> = tx
+        let tombstone: Option<(Option<String>, bool)> = tx
             .query_row(
-                "SELECT cloud_remote_id FROM pending_deletes WHERE local_id = ?1",
-                params![local_id],
-                |row| row.get(0),
+                "SELECT cloud_remote_id, upload_target_id IS NOT NULL
+                    AND upload_target_id IS cloud_remote_id AND upload_path IS ?2
+                 FROM pending_deletes WHERE local_id = ?1",
+                params![local_id, uploaded.path],
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        let Some(cloud_id) = cloud_id else {
+        let Some((cloud_id, replaces_target)) = tombstone else {
             return Ok(false);
         };
-        if cloud_id
-            .as_deref()
-            .is_some_and(|id| id != uploaded.remote_id)
+        // A bound overwrite advances the deleted target's snapshot. A
+        // separately uploaded conflict copy still needs its own cleanup.
+        if !replaces_target
+            && cloud_id
+                .as_deref()
+                .is_some_and(|id| id != uploaded.remote_id)
         {
             tx.execute(
                 "INSERT INTO pending_deletes(remote_id, cloud_remote_id, path, queued_unix)

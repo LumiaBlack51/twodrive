@@ -4,7 +4,68 @@ use std::fs::File;
 use std::io::{Read, Seek, Write};
 use std::path::Path;
 use twodrive_backend::CloudBackend;
-use twodrive_core::{Database, MetadataEntry};
+use twodrive_core::{Database, FileRecord, FileState, MetadataEntry};
+
+// Preserve the timestamp used for resumable uploads. Close the writer and
+// keep the temporary name scoped to this attempt, including provider errors.
+fn freeze_snapshot(
+    snapshot: tempfile::NamedTempFile,
+    modified: std::time::SystemTime,
+) -> anyhow::Result<tempfile::TempPath> {
+    snapshot.as_file().set_modified(modified)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        snapshot
+            .as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o400))?;
+    }
+    Ok(snapshot.into_temp_path())
+}
+
+pub(crate) fn overwrite_still_claimed(db: &Database, record: &FileRecord) -> anyhow::Result<bool> {
+    Ok(db
+        .get_by_remote_id(&record.metadata.remote_id)?
+        .is_some_and(|current| {
+            current.state == FileState::Uploading
+                && current.cloud_remote_id == record.cloud_remote_id
+                && current.cache_path == record.cache_path
+                && current.metadata == record.metadata
+        }))
+}
+
+/// A provider may open the source only after a token refresh or a retry.
+/// An editor can reopen this same cache while the older upload is in flight.
+pub(crate) fn overwrite_snapshot(
+    db: &Database,
+    record: &FileRecord,
+    cache: &Path,
+    mut source: &File,
+) -> anyhow::Result<tempfile::TempPath> {
+    let parent = cache
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("missing cache directory"))?;
+    let mut snapshot = tempfile::NamedTempFile::new_in(parent)?;
+    let before = source.metadata()?;
+    source.rewind()?;
+    // No create digest is needed for a versioned overwrite. File-to-file
+    // copy lets the OS offload the copy on supporting filesystems.
+    let copied = std::io::copy(&mut source, snapshot.as_file_mut())?;
+    let after = source.metadata()?;
+    anyhow::ensure!(
+        before.len() == copied
+            && after.len() == copied
+            && before.modified()? == after.modified()?,
+        "source changed during overwrite snapshot"
+    );
+    // The per-item worker lock excludes other upload claims. A writer must
+    // have left Uploading before changing bytes, even for same-size saves.
+    anyhow::ensure!(
+        overwrite_still_claimed(db, record)?,
+        "overwrite claim changed before sending"
+    );
+    freeze_snapshot(snapshot, before.modified()?)
+}
 
 #[derive(Debug)]
 pub(crate) struct NameCollision;
@@ -90,17 +151,7 @@ impl CreateClaim<'_> {
             remote
         } else {
             let snapshot = snapshot.ok_or_else(|| anyhow::anyhow!("missing create snapshot"))?;
-            // Preserve the timestamp used for resumable uploads. Close the
-            // writer and keep the temporary name scoped to this one attempt.
-            snapshot.as_file().set_modified(before.modified()?)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                snapshot
-                    .as_file()
-                    .set_permissions(std::fs::Permissions::from_mode(0o400))?;
-            }
-            let snapshot = snapshot.into_temp_path();
+            let snapshot = freeze_snapshot(snapshot, before.modified()?)?;
             self.db.record_create_intent(
                 self.local_id,
                 self.path,
