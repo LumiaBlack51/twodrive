@@ -1445,6 +1445,46 @@ fn path_truncate_is_local_and_queues_an_upload() {
 }
 
 #[test]
+fn parent_receipt_wakes_children_that_already_yielded_without_a_recovery_scan() -> anyhow::Result<()>
+{
+    let root = tempfile::tempdir()?;
+    let db = Database::new(root.path().join("queue.sqlite3"));
+    db.init()?;
+    let backend = Arc::new(MockBackend::new());
+    db.create_local_directory("local-upload-root", "/new")?;
+    db.create_local_directory("local-upload-child", "/new/sub")?;
+    let id = "local-upload-paper";
+    let cache = root.path().join("paper.cache");
+    fs::write(&cache, b"paper")?;
+    db.create_local_file(id, "/new/sub/paper", &cache)?;
+    db.mark_dirty_with_size(id, 5)?;
+    // Force the same ordering as a slow parent and faster siblings. There
+    // is no periodic recovery thread to hide a missed notification.
+    let pool = crate::upload_queue::UploadPool::new(
+        db.clone(),
+        root.path().to_owned(),
+        backend.clone(),
+        1,
+    );
+    for task in [id, "local-upload-child", "local-upload-root"] {
+        pool.enqueue(task.to_owned())?;
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while db.get_by_remote_id(id)?.unwrap().state != FileState::Cached {
+        if pool.sender.pending.lock().unwrap().is_empty() || Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    drop(pool);
+    assert!(db.pending_metadata_operations()?.is_empty());
+    let file = backend.get_metadata_by_path("/new/sub/paper")?.unwrap();
+    assert_eq!(backend.download(&file.remote_id)?, b"paper");
+    assert_eq!(db.get_by_remote_id(id)?.unwrap().state, FileState::Cached);
+    Ok(())
+}
+
+#[test]
 fn child_sync_waits_for_parent_move_and_rejects_stale_jobs() {
     let root = test_root("child-sync-parent-move");
     fs::create_dir_all(&root).unwrap();
