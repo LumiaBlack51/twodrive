@@ -1476,3 +1476,89 @@ fn preserved_time_migration_learns_unmodified_v1_rows_but_trusts_explicit_events
     drop(state);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn stale_scan_errors_disappear_when_a_subtree_leaves_scope_but_jobs_stay_paused() {
+    use std::os::unix::fs::symlink;
+    for mode in ["retry", "full", "event"] {
+        let (root, paths) = test_paths("obsolete-scan-errors");
+        paths.ensure().unwrap();
+        let source = root.join("source");
+        let sub = source.join("blocked");
+        let child = sub.join("nested");
+        let file = child.join("old");
+        fs::create_dir_all(&child).unwrap();
+        fs::write(&file, b"private").unwrap();
+        let config = source_config(&source, "/Reports");
+        let roots = configured_known_folders(&config, &paths).unwrap();
+        let backend = MockBackend::new();
+        let db = Database::new(paths.db_path.clone());
+        db.init().unwrap();
+        let mut state = KnownFolderState::load(&paths.data_dir, &roots).unwrap();
+        state
+            .queue_uploads(
+                &paths.data_dir,
+                &[KnownFolderUploadJob {
+                    local_path: file.clone(),
+                    remote_path: "/Reports/blocked/nested/old".into(),
+                    snapshot: FileSnapshot::from_metadata(&fs::metadata(&file).unwrap()),
+                }],
+            )
+            .unwrap();
+        // Model the durable errors left by a partial baseline and a later event.
+        for path in [&sub, &child] {
+            state
+                .scan_errors
+                .insert((roots[0].clone(), path.clone()), Some(0));
+        }
+        state.save(&paths.data_dir).unwrap();
+        let offline = root.join("offline");
+        fs::rename(&source, &offline).unwrap();
+        scan::retry_failed_scans(&paths, &backend, &db, &config, &roots, &mut state).unwrap();
+        assert_eq!(state.scan_errors.len(), 2);
+        assert!(!state.baseline_initialized);
+        fs::rename(&offline, &source).unwrap();
+        fs::rename(&sub, &offline).unwrap();
+        symlink(&offline, &sub).unwrap();
+        match mode {
+            "retry" => scan::retry_failed_scans(&paths, &backend, &db, &config, &roots, &mut state)
+                .unwrap(),
+            "full" => sync_known_folder_root(&paths, &backend, &db, &config, &roots[0], &mut state)
+                .unwrap(),
+            _ => sync_known_folder_paths(
+                &paths,
+                &backend,
+                &db,
+                &config,
+                &roots,
+                &HashSet::from([sub]),
+                &mut state,
+            )
+            .unwrap(),
+        }
+        drop(state);
+        let mut state = KnownFolderState::load(&paths.data_dir, &roots).unwrap();
+        retry_known_folder_uploads(&paths, &backend, &db, &config, &mut state).unwrap();
+        let warning = twodrive_core::known_folder_diagnostics(&config, &paths).unwrap()[0]
+            .warnings
+            .iter()
+            .any(|w| w.contains("Incomplete scan"));
+        let status = (
+            state.scan_errors.len(),
+            state.baseline_initialized,
+            warning,
+            state.pending.len(),
+            state.files.len(),
+        );
+        assert!(
+            backend
+                .get_metadata_by_path("/Reports/blocked/nested/old")
+                .unwrap()
+                .is_none()
+        );
+        drop(state);
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(status, (0, true, false, 1, 0), "{mode}");
+    }
+}
