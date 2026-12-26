@@ -14,6 +14,10 @@ A valid short range resumes at the next byte. TwoDrive checks the range and its 
 
 The Linux mount and CLI check OneDrive delta pages before applying the batch. A repeated page, invalid continuation, missing final cursor or exceeded limit stops the refresh and keeps the previous cursor. One pass accepts up to 100,000 pages and 2,000,000 items including deletion notices, with at most 16 MiB of response data per page and 2 GiB in total. These limits apply to metadata responses only. The next refresh retries from the previous cursor. If errors persist, report the error code without copying continuation links. On unmount the client checks for cancellation between pages and during retry delays. An HTTP request already in progress can still wait for its timeout.
 
+If a write on the ordinary FUSE mount fails, TwoDrive keeps the available local bytes and pauses upload of that revision (`incomplete`, error emblem). Save a separate recovery copy first. To resume, save a complete replacement or truncate and rewrite the file from a verified copy. A successful flush alone cannot confirm the missing bytes. If the application stopped without reporting a write error, restart recovery continues to use the actual cached bytes.
+
+GNOME Files requests status badges in batches of up to 500 paths. It continues polling the 500 most recently seen paths. A failed **Sync** command reports failure even when the command returns no message.
+
 ## Keep or release content
 
 Cloud deletion can remain pending after a path disappears locally. `twodrive status`
@@ -130,6 +134,14 @@ Editor data changes and atomic saves share the configured debounce (default 5 se
 Normal events only update in-memory counters. Project discovery runs only after file churn reaches its limit or aggregate repeated changes reach the project threshold. It checks for the nearest `.git`, `package.json`, `Cargo.toml`, `pyproject.toml`, `go.mod`, `pom.xml`, `build.gradle` or `build.gradle.kts`, at most eight directories upward and never above the configured source. Positive and negative results are cached for the window. At most eight uncached ancestor searches run per window (at most 512 marker metadata checks); additional unknown roots retain file protection until a later window. There is no background project search. Unrecognized projects retain file protection only. Optional `upload_rate_roots` (absolute or `~/` paths) override discovery, with the most specific matching root taking priority. Budgets and discovery caches reset on daemon restart; they protect resource use rather than enforce a durable quota.
 
 Known-folder state now uses `known-folders-state.sqlite3` in the data directory. A legacy `known-folders-state.json` is imported in one transaction and retained as a rollback snapshot; subsequent progress is stored in SQLite, so that JSON is no longer a live queue. Preserve the SQLite state, legacy snapshot and existing recovery state during backup or rollback. Completed uploads update only their own snapshot and queue row. No pending source content is copied into this database.
+
+On Linux, file identity and status change time help detect replacements and edits that preserve length and modification time. Older snapshots lack this evidence. The upgrade does not reread every file to reconstruct past edits. Compare local and cloud copies if you suspect an earlier missed upload. Changes to the device number, inode or status change time (including permission changes) can also trigger an upload. Filesystems with coarse or unreliable metadata can still miss changes.
+
+If a subfolder cannot be read, the watcher keeps existing snapshots and jobs, continues with accessible paths and retries. Check warnings in `twodrive known-folders status` and verify permissions. For a subtree missed during the initial baseline, the watcher uses status change time to distinguish later changes from older files when access returns. Check whether existing files there still need uploading.
+
+After a restart, a saved upload runs only if a ready source still maps that file to the saved destination. Other jobs stay paused in SQLite. Check the daemon log and `twodrive known-folders status`. Restoring the original mapping can resume those jobs with the **latest local contents**. A scan of a changed destination can send existing files there, so check the destination before restarting. Old cloud copies are left alone.
+
+On first upgrade, old snapshots without destination information use the saved job's destination where available. The remaining snapshots adopt the first matching ready mapping as their baseline to avoid uploading unchanged history. An earlier change of destination cannot be inferred from those snapshots. Check that the intended files are present. Keep the pre-upgrade database with the previous program for rollback.
 
 ## Paths and diagnostics
 

@@ -177,7 +177,7 @@ impl CacheJournal {
         } else {
             // Re-imported clean cloud metadata may precede a new publication;
             // it must not be starved by an old physical identity's hints.
-            ensure!(!has_journal_record(&tx,id)? && !tx.query_row("SELECT EXISTS(SELECT 1 FROM files WHERE remote_id=?1 AND state IN ('dirty','writing','uploading','conflict')) OR EXISTS(SELECT 1 FROM local_native_creations WHERE local_id=?1) OR EXISTS(SELECT 1 FROM local_native_captures WHERE local_id=?1)",[id],|r|r.get::<_,bool>(0))?,"retired identity has an unpublished local owner");
+            ensure!(!has_journal_record(&tx,id)? && !tx.query_row("SELECT EXISTS(SELECT 1 FROM files WHERE remote_id=?1 AND state IN ('dirty','writing','incomplete','uploading','conflict')) OR EXISTS(SELECT 1 FROM local_native_creations WHERE local_id=?1) OR EXISTS(SELECT 1 FROM local_native_captures WHERE local_id=?1)",[id],|r|r.get::<_,bool>(0))?,"retired identity has an unpublished local owner");
         }
         let archive = format!("native-deleted-archive-{}", intent.completion_sequence);
         let raw:String=tx.query_row("SELECT record_json FROM local_native_deleted_archives WHERE archive_id=?1 AND local_id=?2",params![archive,id],|r|r.get(0))?;

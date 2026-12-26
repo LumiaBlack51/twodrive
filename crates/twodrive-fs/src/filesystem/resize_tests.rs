@@ -163,14 +163,22 @@ fn path_truncate_rechecks_name_before_claim_and_publication() {
         });
         assert!(result.is_err());
         let moved = db.get_by_path("/moved.txt").unwrap().unwrap();
-        assert_eq!(moved.metadata.size, 10);
         assert_eq!(moved.cache_path.as_ref(), Some(&cache));
         assert_eq!(db.release_path("/moved.txt").unwrap(), 0);
         if stop == ResizeStep::Opened {
+            assert_eq!(moved.metadata.size, 10);
             assert_eq!(fs::read(cache).unwrap(), b"NEW!!extra");
         } else {
-            assert_eq!(moved.state, FileState::Writing);
+            // The publication refused the stale path, but the same identity
+            // and cache now own the failed revision at their new name.
+            assert_eq!(moved.metadata.size, 5);
+            assert_eq!(moved.state, FileState::Incomplete);
             assert_eq!(fs::read(cache).unwrap(), b"NEW!!");
+            recover_interrupted_writes(&db).unwrap();
+            assert_eq!(
+                recover_dirty_uploads(&db, test.fs.backend.as_ref()).unwrap(),
+                0
+            );
         }
     }
 }
@@ -302,41 +310,6 @@ fn path_truncate_failed_set_len_restores_pending_upload_without_restart() {
 }
 
 #[test]
-fn path_truncate_failed_sync_hands_changed_bytes_to_live_recovery() {
-    let (mut test, ino, cache) = offline_edit("resize-failed-sync");
-    let error = test
-        .fs
-        .resize_path(ino, 5, |step| {
-            if step == ResizeStep::Sync {
-                return Err(io::Error::from_raw_os_error(libc::EIO).into());
-            }
-            Ok(())
-        })
-        .unwrap_err();
-    assert_eq!(
-        error.downcast_ref::<io::Error>().unwrap().raw_os_error(),
-        Some(libc::EIO)
-    );
-    let row = test.fs.record_for_ino(ino).unwrap();
-    assert_eq!(row.state, FileState::Dirty);
-    assert_eq!(row.metadata.size, 5);
-    assert_eq!(test.fs.db.release_path(PATH).unwrap(), 0);
-    assert_eq!(fs::read(&cache).unwrap(), b"NEW!!");
-    assert!(test.fs.upload_pool.sender.pending.lock().unwrap()["upload:file-readme"]);
-    assert!(
-        recover_dirty_record(&test.fs.db, test.fs.backend.as_ref(), row, &mut |_, _| Ok(
-            ()
-        ))
-        .unwrap()
-    );
-    let uploaded = test.fs.backend.get_metadata_by_path(PATH).unwrap().unwrap();
-    assert_eq!(
-        test.fs.backend.download(&uploaded.remote_id).unwrap(),
-        b"NEW!!"
-    );
-}
-
-#[test]
 fn revision_restart_only_queues_moves_for_renames_and_promoted_exclusions() {
     for case in ["content", "renamed", "promoted"] {
         let (test, ino, cache) = offline_edit(&format!("restart-{case}"));
@@ -382,4 +355,308 @@ fn revision_restart_only_queues_moves_for_renames_and_promoted_exclusions() {
         let row = test.fs.record_for_ino(ino).unwrap();
         assert_eq!(test.fs.db.begin_upload(&row).unwrap(), case == "content");
     }
+}
+
+#[test]
+fn failed_path_sync_never_publishes_the_changed_prefix() {
+    check_failed_path_sync("prefix", 5, false, false);
+}
+
+#[test]
+fn failed_path_sync_never_unblocks_an_incomplete_reset() {
+    check_failed_path_sync("reset", 0, true, false);
+}
+
+#[test]
+fn failed_path_sync_keeps_the_unchanged_pending_revision() {
+    check_failed_path_sync("unchanged", 10, false, false);
+}
+
+#[test]
+fn failed_path_sync_cannot_be_undone_by_writer_close() {
+    check_failed_path_sync("writer", 5, false, true);
+}
+
+fn check_failed_path_sync(case: &str, size: u64, incomplete: bool, open: bool) {
+    let name = format!("resize-failed-sync-{case}");
+    let (mut test, ino, cache) = offline_edit(&name);
+    let db = Database::new(test.fs.db.path());
+
+    // Make an accidental republish of unchanged content observable even
+    // when all test operations happen in the same wall-clock second.
+    rusqlite::Connection::open(db.path())
+        .unwrap()
+        .execute(
+            "UPDATE files SET modified_unix=81 WHERE remote_id='file-readme'",
+            [],
+        )
+        .unwrap();
+    if incomplete {
+        db.mark_incomplete_write("file-readme", &cache, Some(10))
+            .unwrap();
+    }
+    let before = db.get_by_path(PATH).unwrap().unwrap();
+    let remote = test
+        .fs
+        .backend
+        .download(before.cloud_remote_id.as_ref().unwrap())
+        .unwrap();
+    let writer = open.then(|| {
+        let (_, fh, _) = test
+            .fs
+            .create_overwrite_upload(before.clone(), false)
+            .unwrap();
+        test.fs.begin_handle_write(fh).unwrap();
+        fh
+    });
+    let error = test
+        .fs
+        .resize_path(ino, size, |step| {
+            if step == ResizeStep::Sync {
+                return Err(io::Error::from_raw_os_error(libc::EIO).into());
+            }
+            Ok(())
+        })
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<io::Error>().unwrap().raw_os_error(),
+        Some(libc::EIO)
+    );
+    if let Some(fh) = writer {
+        test.fs.queue_upload_handle(fh).unwrap();
+        test.fs.write_handles.remove(&fh);
+    }
+    let row = db.get_by_path(PATH).unwrap().unwrap();
+    let changed = size != before.metadata.size;
+    assert_eq!(
+        row.state,
+        if changed {
+            FileState::Incomplete
+        } else {
+            before.state
+        }
+    );
+    assert_eq!(row.metadata.size, size);
+    assert_eq!(row.cache_path.as_ref(), Some(&cache));
+    assert_eq!(db.release_path(PATH).unwrap(), 0);
+    assert_eq!(fs::read(&cache).unwrap(), &b"NEW!!extra"[..size as usize]);
+    if changed {
+        assert!(!test.fs.upload_pool.sender.pending.lock().unwrap()["upload:file-readme"]);
+        assert_eq!(
+            recover_dirty_uploads(&db, test.fs.backend.as_ref()).unwrap(),
+            0
+        );
+        let restarted = Database::new(db.path());
+        recover_interrupted_writes(&restarted).unwrap();
+        assert_eq!(
+            recover_dirty_uploads(&restarted, test.fs.backend.as_ref()).unwrap(),
+            0
+        );
+        assert_eq!(
+            restarted.get_by_path(PATH).unwrap().unwrap().state,
+            FileState::Incomplete
+        );
+        assert_eq!(
+            test.fs
+                .backend
+                .download(row.cloud_remote_id.as_ref().unwrap())
+                .unwrap(),
+            remote
+        );
+    } else {
+        assert_eq!(row.metadata.modified_unix, before.metadata.modified_unix);
+        assert_eq!(
+            recover_dirty_uploads(&db, test.fs.backend.as_ref()).unwrap(),
+            1
+        );
+        let uploaded = test.fs.backend.get_metadata_by_path(PATH).unwrap().unwrap();
+        assert_eq!(
+            test.fs.backend.download(&uploaded.remote_id).unwrap(),
+            b"NEW!!extra"
+        );
+    }
+}
+
+#[test]
+fn failed_path_sync_does_not_replace_a_cloud_file_with_a_fresh_empty_cache() {
+    let mut test = TestFs::new("resize-cold-failed-sync");
+    let ino = test.fs.inodes.ino_for_path(PATH).unwrap();
+    let before = test.fs.record_for_ino(ino).unwrap();
+    assert!(before.cache_path.is_none());
+    test.fs
+        .upload_pool
+        .sender
+        .pending
+        .lock()
+        .unwrap()
+        .insert("upload:file-readme".into(), false);
+    let error = test
+        .fs
+        .resize_path(ino, 0, |step| {
+            if step == ResizeStep::Sync {
+                return Err(io::Error::from_raw_os_error(libc::EIO).into());
+            }
+            Ok(())
+        })
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<io::Error>().unwrap().raw_os_error(),
+        Some(libc::EIO)
+    );
+    let db = Database::new(test.fs.db.path());
+    recover_interrupted_writes(&db).unwrap();
+    let after = db.get_by_path(PATH).unwrap().unwrap();
+    assert_eq!(after.state, before.state);
+    assert_eq!(after.metadata.size, before.metadata.size);
+    assert_eq!(after.cache_path, None);
+    assert_eq!(
+        recover_dirty_uploads(&db, test.fs.backend.as_ref()).unwrap(),
+        0
+    );
+    assert!(!test.fs.upload_pool.sender.pending.lock().unwrap()["upload:file-readme"]);
+}
+
+#[test]
+fn failed_resize_publication_preserves_online_file() {
+    check_resize_publication(true, false, false);
+}
+
+#[test]
+fn failed_resize_publication_cannot_upload_after_restart() {
+    check_resize_publication(false, false, false);
+}
+
+#[test]
+fn failed_resize_publication_cannot_upload_on_writer_close() {
+    check_resize_publication(false, true, false);
+}
+
+#[test]
+fn failed_resize_publication_survives_unavailable_rollback_and_failure_record() {
+    check_resize_publication(true, false, true);
+    check_resize_publication(false, false, true);
+    check_resize_publication(false, true, true);
+}
+
+fn check_resize_publication(cold: bool, open: bool, reject_all: bool) {
+    let mut test = TestFs::new(&format!("publish-{cold}-{open}-{reject_all}"));
+    let ino = test.fs.inodes.ino_for_path(PATH).unwrap();
+    let db = Database::new(test.fs.db.path());
+    let original = db.get_by_path(PATH).unwrap().unwrap();
+    let remote = test.fs.backend.download("file-readme").unwrap();
+    assert!(original.cache_path.is_none());
+    let expected: &[u8] = if cold { b"" } else { b"NEW!!" };
+    if !cold {
+        let cache = test.fs.ensure_cached(&original).unwrap();
+        fs::write(cache, b"NEW!!extra").unwrap();
+        db.mark_dirty_with_size("file-readme", 10).unwrap();
+    }
+    test.fs
+        .upload_pool
+        .sender
+        .pending
+        .lock()
+        .unwrap()
+        .insert("upload:file-readme".into(), false);
+    let writer = open.then(|| {
+        let row = db.get_by_path(PATH).unwrap().unwrap();
+        let (_, fh, _) = test.fs.create_overwrite_upload(row, false).unwrap();
+        test.fs.change_handle_bytes(fh, 0, Some(b"NEW!!")).unwrap();
+        fh
+    });
+    let conn = rusqlite::Connection::open(db.path()).unwrap();
+    let condition = if reject_all {
+        "NEW.size != OLD.size OR NEW.state != OLD.state"
+    } else {
+        "NEW.size != OLD.size AND NEW.state != 'incomplete'"
+    };
+    conn.execute_batch(&format!(
+        "CREATE TRIGGER reject_resize BEFORE UPDATE ON files
+         WHEN OLD.remote_id='file-readme' AND OLD.state='writing' AND ({condition})
+         BEGIN SELECT RAISE(ABORT, 'resize publication failed'); END;"
+    ))
+    .unwrap();
+    let err = test
+        .fs
+        .truncate_without_handle(ino, expected.len() as u64)
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("resize publication failed"));
+    conn.execute_batch("DROP TRIGGER reject_resize").unwrap();
+    let failed = db.get_by_path(PATH).unwrap().unwrap();
+    let marker = failed
+        .cache_path
+        .map(|cache| cache.with_added_extension("twodrive-incomplete"));
+    assert_eq!(
+        marker.as_ref().is_some_and(|path| path.exists()),
+        reject_all
+    );
+    if let Some(fh) = writer {
+        test.fs.queue_upload_handle(fh).unwrap();
+        test.fs.write_handles.remove(&fh);
+    }
+    let reopened = Database::new(db.path());
+    recover_interrupted_writes(&reopened).unwrap();
+    assert_eq!(
+        recover_dirty_uploads(&reopened, test.fs.backend.as_ref()).unwrap(),
+        0
+    );
+    assert_eq!(test.fs.backend.download("file-readme").unwrap(), remote);
+    assert!(!test.fs.upload_pool.sender.pending.lock().unwrap()["upload:file-readme"]);
+    assert!(!marker.is_some_and(|path| path.exists()));
+    let row = reopened.get_by_path(PATH).unwrap().unwrap();
+    if cold && !reject_all {
+        assert_eq!(row.state, original.state);
+        assert_eq!(row.metadata, original.metadata);
+        assert!(row.cache_path.is_none());
+        return;
+    }
+    assert_eq!(row.state, FileState::Incomplete);
+    assert_eq!(row.metadata.size, expected.len() as u64);
+    assert_eq!(reopened.prune_cache(0).unwrap(), 0);
+    assert_eq!(
+        fs::read(row.cache_path.as_ref().unwrap()).unwrap(),
+        expected
+    );
+    let (_, fh, _) = test.fs.create_overwrite_upload(row, true).unwrap();
+    test.fs
+        .change_handle_bytes(fh, 0, Some(b"complete"))
+        .unwrap();
+    test.fs.queue_upload_handle(fh).unwrap();
+    test.fs.write_handles.remove(&fh);
+    assert_eq!(
+        recover_dirty_uploads(&reopened, test.fs.backend.as_ref()).unwrap(),
+        1
+    );
+    assert_eq!(
+        test.fs.backend.download("file-readme").unwrap(),
+        b"complete"
+    );
+}
+
+#[test]
+fn failed_resize_publication_without_byte_changes_preserves_the_prior_edit() {
+    let (mut test, ino, _) = offline_edit("publish-noop");
+    let db = Database::new(test.fs.db.path());
+    // A successful SQL execution affecting no rows is not a publication.
+    let conn = rusqlite::Connection::open(db.path()).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER ignore_resize BEFORE UPDATE OF size ON files
+         WHEN OLD.remote_id='file-readme' AND OLD.state='writing'
+         BEGIN SELECT RAISE(IGNORE); END;",
+    )
+    .unwrap();
+    assert!(test.fs.truncate_without_handle(ino, 10).is_err());
+    conn.execute_batch("DROP TRIGGER ignore_resize").unwrap();
+    assert_eq!(
+        db.get_by_path(PATH).unwrap().unwrap().state,
+        FileState::Dirty
+    );
+    assert_eq!(
+        recover_dirty_uploads(&db, test.fs.backend.as_ref()).unwrap(),
+        1
+    );
+    assert_eq!(
+        test.fs.backend.download("file-readme").unwrap(),
+        b"NEW!!extra"
+    );
 }

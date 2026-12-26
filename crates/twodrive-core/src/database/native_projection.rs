@@ -158,7 +158,7 @@ impl CacheJournal {
     }
     pub fn native_work_ids(&self) -> anyhow::Result<Vec<String>> {
         let conn = journal_connection(&self.0.db)?;
-        let mut stmt=conn.prepare("SELECT f.remote_id FROM files f WHERE f.state IN ('dirty','writing','uploading','conflict','error','hydrating')
+        let mut stmt=conn.prepare("SELECT f.remote_id FROM files f WHERE f.state IN ('dirty','writing','incomplete','uploading','conflict','error','hydrating')
             OR EXISTS(SELECT 1 FROM local_native_dirty n WHERE n.cloud_id=f.remote_id OR n.cloud_id=f.cloud_remote_id)
             OR EXISTS(SELECT 1 FROM local_native_captures c WHERE c.local_id=f.remote_id)
             OR EXISTS(SELECT 1 FROM local_cache_journal j WHERE j.local_id=f.remote_id AND (j.dirty_intent=1 OR j.recovery_required=1 OR j.uncertain_upload=1 OR j.upload_generation IS NOT NULL OR j.writers>0 OR j.generation<>j.acknowledged_generation OR j.base_etag<>f.etag OR j.cloud_path<>f.path OR j.cloud_id IS NOT f.cloud_remote_id OR j.cache_path IS NOT f.cache_path))")?;

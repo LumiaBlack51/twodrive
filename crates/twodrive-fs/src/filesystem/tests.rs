@@ -30,6 +30,10 @@ use twodrive_backend::DeltaResult;
 
 #[path = "deletion_tests.rs"]
 mod deletion_tests;
+#[path = "incomplete_tests.rs"]
+mod incomplete_tests;
+#[path = "inode_tests.rs"]
+mod inode_tests;
 #[path = "office_owner_tests.rs"]
 mod office_owner_tests;
 #[path = "replacement_tests.rs"]

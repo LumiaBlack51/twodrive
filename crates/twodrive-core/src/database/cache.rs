@@ -7,6 +7,101 @@ use crate::paths::normalize_cloud_path;
 use crate::{FileRecord, FileState, now_unix};
 
 impl Database {
+    /// A later sync or close only confirms the bytes that did reach the cache.
+    /// Bind the failure to this cache, never to an open but replaced inode.
+    pub fn mark_incomplete_write(
+        &self,
+        id: &str,
+        cache: &Path,
+        size: Option<u64>,
+    ) -> anyhow::Result<()> {
+        if let Err(err) = self.store_incomplete_write(id, cache, size) {
+            // A rejected publication may be a lost cache binding. Do not
+            // leave a path-only marker for a different owner. If SQLite
+            // cannot even confirm ownership, retain the fail-closed fallback.
+            if let Ok(row) = self.get_by_remote_id(id)
+                && row.as_ref().and_then(|r| r.cache_path.as_deref()) != Some(cache)
+            {
+                return Err(err);
+            }
+            // SQLite can also be out of space. An empty file on the cache
+            // volume normally needs no data blocks. Fail closed on the marker
+            // until SQLite records the error at close or startup.
+            let marker = cache.with_added_extension("twodrive-incomplete");
+            match fs::File::create_new(marker) {
+                Ok(file) => {
+                    file.sync_all()?;
+                    #[cfg(unix)]
+                    if let Some(parent) = cache.parent() {
+                        fs::File::open(parent)?.sync_all()?;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => {
+                    return Err(err.context(format!("cannot preserve failed write marker: {e}")));
+                }
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub(super) fn write_failure_pending(cache: &Path) -> anyhow::Result<bool> {
+        match fs::symlink_metadata(cache.with_added_extension("twodrive-incomplete")) {
+            Ok(m) => {
+                anyhow::ensure!(m.is_file() && m.len() == 0, "unexpected failure marker");
+                Ok(true)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn recover_write_failure(&self, id: &str, cache: &Path) -> anyhow::Result<bool> {
+        if !Self::write_failure_pending(cache)? {
+            return Ok(false);
+        }
+        let size = cache.metadata().ok().map(|m| m.len());
+        self.store_incomplete_write(id, cache, size)?;
+        fs::remove_file(cache.with_added_extension("twodrive-incomplete"))?;
+        Ok(true)
+    }
+
+    fn store_incomplete_write(
+        &self,
+        id: &str,
+        cache: &Path,
+        size: Option<u64>,
+    ) -> anyhow::Result<()> {
+        let changed = self.connect()?.execute(
+            "UPDATE files SET state='incomplete', size=COALESCE(?3,size), modified_unix=?4,
+             cache_accessed_unix=?4 WHERE remote_id=?1 AND cache_path=?2 AND is_dir=0",
+            params![id, cache.to_string_lossy(), size, now_unix()],
+        )?;
+        anyhow::ensure!(
+            changed == 1,
+            "failed write cache no longer belongs to the file"
+        );
+        Ok(())
+    }
+
+    /// An explicit zero-length truncate discards all bytes from the failed
+    /// generation. Never lift the block on open, before truncate succeeds.
+    pub fn reset_incomplete_write(&self, id: &str, path: &str, cache: &Path) -> anyhow::Result<()> {
+        self.recover_write_failure(id, cache)?;
+        let state = if self.excludes_file_name(&crate::paths::cloud_name(path)) {
+            "local_only"
+        } else {
+            "writing"
+        };
+        self.connect()?.execute(
+            "UPDATE files SET state=?3, size=0, modified_unix=?4
+             WHERE remote_id=?1 AND cache_path=?2 AND state='incomplete' AND path=?5",
+            params![id, cache.to_string_lossy(), state, now_unix(), path],
+        )?;
+        Ok(())
+    }
+
     /// Claim the inspected cache/remote baseline before a delayed first write.
     /// A concurrent delta or upload completion must not supply a newer ETag
     /// for bytes that were opened from an older cached version.
@@ -34,7 +129,7 @@ impl Database {
 
     fn claim_write(&self, record: &FileRecord, cache: Option<&Path>) -> anyhow::Result<bool> {
         Ok(self.connect()?.execute(
-            "UPDATE files SET state = ?8, cache_path = ?9
+            "UPDATE files SET state = CASE WHEN state='incomplete' THEN state ELSE ?8 END, cache_path = ?9
              WHERE remote_id = ?1 AND cache_path IS ?2 AND cloud_remote_id IS ?3
                AND etag = ?4 AND (state = ?5 OR (?5 = 'dirty' AND state = 'uploading'))
                AND size = ?6 AND modified_unix = ?7 AND path = ?10 AND is_dir = 0",
@@ -82,7 +177,9 @@ impl Database {
                 record.metadata.remote_id,
                 record.metadata.path,
                 cache.to_string_lossy(),
-                if self.excludes_upload(record) {
+                if record.state == FileState::Incomplete {
+                    "incomplete"
+                } else if self.excludes_upload(record) {
                     "local_only"
                 } else {
                     "writing"
@@ -107,7 +204,9 @@ impl Database {
         writer_open: bool,
     ) -> anyhow::Result<()> {
         let excluded = self.excludes_upload(record);
-        let state = if excluded {
+        let state = if record.state == FileState::Incomplete && size != 0 {
+            FileState::Incomplete
+        } else if excluded {
             FileState::LocalOnly
         } else if writer_open {
             FileState::Writing
@@ -125,7 +224,13 @@ impl Database {
                 record.metadata.remote_id,
                 record.metadata.path,
                 cache.to_string_lossy(),
-                if excluded { "local_only" } else { "writing" },
+                if record.state == FileState::Incomplete {
+                    "incomplete"
+                } else if excluded {
+                    "local_only"
+                } else {
+                    "writing"
+                },
                 record.cloud_remote_id,
                 record.metadata.etag,
                 record.metadata.size as i64,
@@ -140,7 +245,7 @@ impl Database {
     /// size as Writing, never as an uploadable handle-less generation.
     pub fn begin_truncated_write(&self, record: &FileRecord, cache: &Path) -> anyhow::Result<bool> {
         Ok(self.connect()?.execute(
-            "UPDATE files SET state = ?1, size = 0,
+            "UPDATE files SET state = CASE WHEN state='incomplete' THEN state ELSE ?1 END, size = CASE WHEN state='incomplete' THEN size ELSE 0 END,
             cache_path = ?2, cache_accessed_unix = ?3, modified_unix = ?3
             WHERE remote_id = ?4 AND state = ?5 AND cache_path IS ?6
                 AND cloud_remote_id IS ?7 AND etag = ?8 AND size = ?9 AND modified_unix = ?10",
@@ -394,6 +499,11 @@ impl Database {
         {
             return Ok(false);
         }
+        if let Some(cache) = &record.cache_path
+            && Self::write_failure_pending(cache)?
+        {
+            return Ok(false);
+        }
         let changed = self.connect()?.execute(
             "UPDATE files SET state = 'uploading', upload_path = path,
                 upload_create_sha256 = CASE WHEN upload_path = path AND upload_cache_path IS cache_path
@@ -427,7 +537,7 @@ impl Database {
     pub fn mark_dirty_with_size(&self, remote_id: &str, size: u64) -> anyhow::Result<()> {
         let conn = self.connect()?;
         let changed = conn.execute(
-            "UPDATE files SET state = CASE WHEN state = 'local_only' THEN state ELSE ?1 END, size = ?2, modified_unix = ?3 WHERE remote_id = ?4",
+            "UPDATE files SET state = CASE WHEN state IN ('local_only','incomplete') THEN state ELSE ?1 END, size = ?2, modified_unix = ?3 WHERE remote_id = ?4",
             params![
                 FileState::Dirty.as_str(),
                 i64::try_from(size).unwrap_or(i64::MAX),

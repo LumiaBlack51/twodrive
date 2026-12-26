@@ -367,8 +367,8 @@ pub(super) fn worker(app: &App, p: &Profile) -> anyhow::Result<()> {
     let writable = backend.manual_upload_supported();
     let persistent = State::new(account_cache(app, p, &binding).join("vfs"))?;
     let recovery = account_cache(app, p, &binding).join("write-recovery");
-    if writable && dirty_cache(&persistent.dir)? == 0 && recovery.join("observed.json").exists() {
-        fs::remove_file(recovery.join("observed.json"))?;
+    if writable && dirty_cache(&persistent.dir)? == 0 {
+        twodrive_dev::mount_write::reset_clean_observations(&recovery)?;
     }
     let bridge = if matches!(p.kind.as_str(), "icloud" | "baidu") {
         Bridge::start_indexed(
