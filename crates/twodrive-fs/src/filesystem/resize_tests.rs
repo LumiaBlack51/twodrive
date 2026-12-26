@@ -235,7 +235,16 @@ fn path_resize_hydrates_before_nonzero_change_and_respects_pin() {
 
 #[test]
 fn path_resize_syncs_office_map_and_retains_closed_upload_deadline() {
-    let (mut test, ino, db, cache) = dirty_file("resize-office");
+    verify_office_resize(false);
+}
+
+#[test]
+fn path_resize_failed_office_sync_pauses_logical_bytes() {
+    verify_office_resize(true);
+}
+
+fn verify_office_resize(fail: bool) {
+    let (mut test, ino, db, cache) = dirty_file(&format!("resize-office-{fail}"));
     let id = db.get_by_path(PATH).unwrap().unwrap().metadata.remote_id;
     db.move_subtree_and_queue(&id, "/report.pptx").unwrap();
     assert!(db.get_by_path("/report.pptx").unwrap().is_some());
@@ -248,34 +257,38 @@ fn path_resize_syncs_office_map_and_retains_closed_upload_deadline() {
         .unwrap();
     map.write(0, b"NEW!!").unwrap();
     drop(map);
-    let err = test
-        .fs
-        .resize_path(ino, old_size - 5, |step| {
-            if step == ResizeStep::Resized {
-                anyhow::bail!("Office sync unavailable");
-            }
-            Ok(())
-        })
-        .unwrap_err();
-    assert_eq!(err.to_string(), "Office sync unavailable");
-    assert!(db.upload_settling(&id).unwrap());
-    assert_eq!(
-        db.get_by_remote_id(&id).unwrap().unwrap().metadata.size,
-        old_size - 5
-    );
+    if fail {
+        let err = test
+            .fs
+            .resize_path(ino, old_size - 5, |step| {
+                if step == ResizeStep::Resized {
+                    anyhow::bail!("Office sync unavailable");
+                }
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(err.to_string(), "Office sync unavailable");
+        let row = db.get_by_remote_id(&id).unwrap().unwrap();
+        assert_eq!(row.state, FileState::Incomplete);
+        assert_eq!(row.metadata.size, old_size - 5);
+    }
     test.fs.truncate_without_handle(ino, old_size - 5).unwrap();
     assert_eq!(cache.metadata().unwrap().len(), old_size);
     assert_eq!(crate::office::logical_size(&cache).unwrap(), old_size - 5);
     assert_eq!(crate::cache_io::read_slice(&cache, 0, 5).unwrap(), b"NEW!!");
-    assert!(db.upload_settling(&id).unwrap());
+    assert_eq!(db.upload_settling(&id).unwrap(), !fail);
     assert_eq!(
         db.get_by_remote_id(&id).unwrap().unwrap().state,
-        FileState::Dirty
+        if fail {
+            FileState::Incomplete
+        } else {
+            FileState::Dirty
+        }
     );
 }
 
 #[test]
-fn path_resize_io_errors_keep_pending_edits_recoverable_without_restart() {
+fn path_resize_errors_distinguish_unchanged_and_modified_bytes() {
     for fail_at in [
         ResizeStep::Claimed,
         ResizeStep::Resized,
@@ -296,27 +309,199 @@ fn path_resize_io_errors_keep_pending_edits_recoverable_without_restart() {
             err.downcast_ref::<io::Error>().unwrap().raw_os_error(),
             Some(libc::EIO)
         );
-        let expected: &[u8] = if fail_at == ResizeStep::Claimed {
-            b"NEW!!extra"
-        } else {
-            b"NEW!!"
-        };
+        let unchanged = fail_at == ResizeStep::Claimed;
+        let expected: &[u8] = if unchanged { b"NEW!!extra" } else { b"NEW!!" };
         let row = db.get_by_remote_id(&id).unwrap().unwrap();
-        assert_eq!(row.state, FileState::Dirty);
+        assert_eq!(
+            row.state,
+            if unchanged {
+                FileState::Dirty
+            } else {
+                FileState::Incomplete
+            }
+        );
         assert_eq!(row.metadata.size, expected.len() as u64);
         assert_eq!(db.release_path(PATH).unwrap(), 0);
         assert_eq!(fs::read(&cache).unwrap(), expected);
         assert_eq!(
             recover_dirty_uploads(&db, test.fs.backend.as_ref()).unwrap(),
-            1
+            usize::from(unchanged)
         );
         let saved = db.get_by_remote_id(&id).unwrap().unwrap();
+        let content = test
+            .fs
+            .backend
+            .download(saved.cloud_remote_id.as_ref().unwrap())
+            .unwrap();
+        if unchanged {
+            assert_eq!(content, expected);
+        } else {
+            assert!(!content.starts_with(b"NEW!!"));
+        }
+    }
+}
+
+#[test]
+fn failed_path_sync_never_publishes_the_changed_prefix() {
+    check_failed_path_sync("prefix", 5, false, false);
+}
+
+#[test]
+fn failed_path_sync_never_unblocks_an_incomplete_reset() {
+    check_failed_path_sync("reset", 0, true, false);
+}
+
+#[test]
+fn failed_path_sync_keeps_the_unchanged_pending_revision() {
+    check_failed_path_sync("unchanged", 10, false, false);
+}
+
+#[test]
+fn failed_path_sync_cannot_be_undone_by_writer_close() {
+    check_failed_path_sync("writer", 5, false, true);
+}
+
+fn check_failed_path_sync(case: &str, size: u64, incomplete: bool, open: bool) {
+    let name = format!("resize-failed-sync-{case}");
+    let (mut test, ino, db, cache) = dirty_file(&name);
+    test.fs
+        .upload_pool
+        .sender
+        .pending
+        .lock()
+        .unwrap()
+        .insert("upload:file-readme".into(), false);
+
+    // Make an accidental republish of unchanged content observable even
+    // when all test operations happen in the same wall-clock second.
+    rusqlite::Connection::open(db.path())
+        .unwrap()
+        .execute(
+            "UPDATE files SET modified_unix=81 WHERE remote_id='file-readme'",
+            [],
+        )
+        .unwrap();
+    if incomplete {
+        db.mark_incomplete_write("file-readme", &cache, Some(10))
+            .unwrap();
+    }
+    let before = db.get_by_path(PATH).unwrap().unwrap();
+    let remote = test
+        .fs
+        .backend
+        .download(before.cloud_remote_id.as_ref().unwrap())
+        .unwrap();
+    let writer = open.then(|| {
+        let (_, fh, _) = test
+            .fs
+            .create_overwrite_upload(before.clone(), false)
+            .unwrap();
+        test.fs.begin_handle_write(fh).unwrap();
+        fh
+    });
+    let error = test
+        .fs
+        .resize_path(ino, size, |step| {
+            if step == ResizeStep::Resized {
+                return Err(io::Error::from_raw_os_error(libc::EIO).into());
+            }
+            Ok(())
+        })
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<io::Error>().unwrap().raw_os_error(),
+        Some(libc::EIO)
+    );
+    if let Some(fh) = writer {
+        test.fs.queue_upload_handle(fh).unwrap();
+        test.fs.write_handles.remove(&fh);
+    }
+    let row = db.get_by_path(PATH).unwrap().unwrap();
+    let changed = size != before.metadata.size;
+    assert_eq!(
+        row.state,
+        if changed {
+            FileState::Incomplete
+        } else {
+            before.state
+        }
+    );
+    assert_eq!(row.metadata.size, size);
+    assert_eq!(row.cache_path.as_ref(), Some(&cache));
+    assert_eq!(db.release_path(PATH).unwrap(), 0);
+    assert_eq!(fs::read(&cache).unwrap(), &b"NEW!!extra"[..size as usize]);
+    if changed {
+        assert!(!test.fs.upload_pool.sender.pending.lock().unwrap()["upload:file-readme"]);
+        assert_eq!(
+            recover_dirty_uploads(&db, test.fs.backend.as_ref()).unwrap(),
+            0
+        );
+        let restarted = Database::new(db.path());
+        recover_interrupted_writes(&restarted).unwrap();
+        assert_eq!(
+            recover_dirty_uploads(&restarted, test.fs.backend.as_ref()).unwrap(),
+            0
+        );
+        assert_eq!(
+            restarted.get_by_path(PATH).unwrap().unwrap().state,
+            FileState::Incomplete
+        );
         assert_eq!(
             test.fs
                 .backend
-                .download(saved.cloud_remote_id.as_ref().unwrap())
+                .download(row.cloud_remote_id.as_ref().unwrap())
                 .unwrap(),
-            expected
+            remote
+        );
+    } else {
+        assert_eq!(row.metadata.modified_unix, before.metadata.modified_unix);
+        assert_eq!(
+            recover_dirty_uploads(&db, test.fs.backend.as_ref()).unwrap(),
+            1
+        );
+        let uploaded = test.fs.backend.get_metadata_by_path(PATH).unwrap().unwrap();
+        assert_eq!(
+            test.fs.backend.download(&uploaded.remote_id).unwrap(),
+            b"NEW!!extra"
         );
     }
+}
+
+#[test]
+fn failed_path_sync_does_not_replace_a_cloud_file_with_a_fresh_empty_cache() {
+    let mut test = TestFs::new("resize-cold-failed-sync");
+    let ino = test.fs.inodes.ino_for_path(PATH).unwrap();
+    let before = test.fs.record_for_ino(ino).unwrap();
+    assert!(before.cache_path.is_none());
+    test.fs
+        .upload_pool
+        .sender
+        .pending
+        .lock()
+        .unwrap()
+        .insert("upload:file-readme".into(), false);
+    let error = test
+        .fs
+        .resize_path(ino, 0, |step| {
+            if step == ResizeStep::Resized {
+                return Err(io::Error::from_raw_os_error(libc::EIO).into());
+            }
+            Ok(())
+        })
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<io::Error>().unwrap().raw_os_error(),
+        Some(libc::EIO)
+    );
+    let db = Database::new(test.fs.db.path());
+    recover_interrupted_writes(&db).unwrap();
+    let after = db.get_by_path(PATH).unwrap().unwrap();
+    assert_eq!(after.state, before.state);
+    assert_eq!(after.metadata.size, before.metadata.size);
+    assert_eq!(after.cache_path, None);
+    assert_eq!(
+        recover_dirty_uploads(&db, test.fs.backend.as_ref()).unwrap(),
+        0
+    );
+    assert!(!test.fs.upload_pool.sender.pending.lock().unwrap()["upload:file-readme"]);
 }

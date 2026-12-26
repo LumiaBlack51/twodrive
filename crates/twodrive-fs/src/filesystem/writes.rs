@@ -676,7 +676,6 @@ impl<B: CloudBackend> TwoDriveFs<B> {
                 return Err(err);
             }
         };
-        let mut resized = false;
         let result = (|| -> anyhow::Result<()> {
             #[cfg(test)]
             step(ResizeStep::Claimed)?;
@@ -685,7 +684,6 @@ impl<B: CloudBackend> TwoDriveFs<B> {
             } else {
                 file.set_len(size)?;
             }
-            resized = true;
             #[cfg(test)]
             step(ResizeStep::Resized)?;
             if let Some(o) = &office {
@@ -697,23 +695,27 @@ impl<B: CloudBackend> TwoDriveFs<B> {
             Ok(())
         })();
         check_file()?;
-        if let Err(err) = &result {
-            let current = crate::office::handle_size(&cache_path, &file, office.as_ref())?;
-            if !resized && current == before {
+        if let Err(err) = result {
+            // Both set_len and the Office transaction only change bytes if the
+            // logical length changes. A fresh zero cache has no previous local
+            // content and must not replace an online-only file on failure.
+            let current = crate::office::handle_size(&cache_path, &file, office.as_ref()).ok();
+            if current == Some(before) {
                 claim.restore()?;
                 if fresh {
                     drop(file);
                     let _ = self.db.remove_unreferenced_cache(&cache_path);
                 }
-                return result;
+            } else {
+                // Never publish the failed revision, even transiently. The
+                // gate also prevents a checkpoint from claiming these bytes.
+                self.db
+                    .mark_incomplete_write(&record.metadata.remote_id, &cache_path, current)?;
+                if let Some(current) = current {
+                    self.inodes.replace_size(ino, current);
+                }
             }
-            // set_len and the Office transaction are atomic. A failed sync
-            // still leaves the new length visible. Keep it recoverable by the
-            // live dirty sweep, without reporting success to the application.
-            anyhow::ensure!(
-                current == size,
-                "unexpected cache length after resize failure: {err}"
-            );
+            return Err(err);
         }
         let writer_open = self.write_handles.values().any(|h| {
             h.record_remote_id == record.metadata.remote_id
@@ -724,7 +726,6 @@ impl<B: CloudBackend> TwoDriveFs<B> {
         });
         claim.finish(writer_open)?;
         self.inodes.replace_size(ino, size);
-        result?;
         #[cfg(test)]
         step(ResizeStep::Committed)?;
         if !writer_open && !self.db.excludes_upload(&record) {
