@@ -26,6 +26,20 @@ class TrayPanel extends StatelessWidget {
     final provider = c.providerLabel;
     final label = c.account;
     final backup = c.status['backup'] as Map? ?? {};
+    final backupError =
+        backup['last_error'] as String? ??
+        (backup['state'] == 'error' ? backup['error'] as String? : null);
+    final scannedDirectories = backup['scanned_directories'];
+    final scannedEntries = backup['scanned_entries'];
+    final scanProgress =
+        backup['state'] == 'scanning' &&
+            scannedDirectories is int &&
+            scannedEntries is int
+        ? tr('已扫描 {arg0} 个目录 · 已检查 {arg1} 项', [
+            scannedDirectories,
+            scannedEntries,
+          ])
+        : null;
     final overall = c.status['overall'] as Map?;
     final issues = (overall?['issues'] as List?) ?? [];
     final fallback = c.proxyFallback;
@@ -88,6 +102,8 @@ class TrayPanel extends StatelessWidget {
         ? tr('需要处理')
         : fallback
         ? tr('已连接 · 使用系统／代理兜底')
+        : backup['state'] == 'scanning' && c.syncActivity.isEmpty
+        ? tr('正在扫描备份')
         : c.syncing
         ? tr('正在同步')
         : (backup['folders'] as num? ?? 0) > 0 &&
@@ -343,6 +359,22 @@ class TrayPanel extends StatelessWidget {
                                   ),
                               ],
                             ),
+                            if (scanProgress != null)
+                              Padding(
+                                padding: const EdgeInsets.only(
+                                  left: 27,
+                                  top: 2,
+                                ),
+                                child: Text(
+                                  scanProgress,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    color: Colors.blueGrey,
+                                    fontSize: 12,
+                                  ),
+                                ),
+                              ),
                             const SizedBox(height: 8),
                             StorageUsageView(
                               ring: true,
@@ -369,6 +401,22 @@ class TrayPanel extends StatelessWidget {
                           padding: const EdgeInsets.all(8),
                           child: Text(
                             tr('以下设备正在使用系统网络：{arg0}', [otherFallbacks]),
+                          ),
+                        ),
+                      if (backupError != null && backupError != issue)
+                        Padding(
+                          padding: const EdgeInsets.all(12),
+                          child: Tooltip(
+                            message: tr(backupError),
+                            child: Text(
+                              tr('上次备份失败 · {arg0}', [tr(backupError)]),
+                              maxLines: 3,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                color: Colors.blueGrey,
+                                fontSize: 12,
+                              ),
+                            ),
                           ),
                         ),
                       if (issue != null)

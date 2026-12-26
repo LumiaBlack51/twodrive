@@ -111,6 +111,27 @@ fn read_bounded<T: DeserializeOwned>(path: &Path) -> anyhow::Result<T> {
     ensure!(bytes.len() <= MAX_JSON, "control JSON too large");
     Ok(serde_json::from_slice(&bytes)?)
 }
+
+#[cfg(windows)]
+fn replace_response_windows(
+    dir: &Dir,
+    source: &str,
+    mut wait: impl FnMut(Duration),
+) -> std::io::Result<()> {
+    for retry in 0..=6 {
+        match dir.rename(source, dir, "response.json") {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                let Some(delay) = crate::state::windows_replace_delay(&error, retry) else {
+                    return Err(error);
+                };
+                wait(delay);
+            }
+        }
+    }
+    unreachable!()
+}
+
 fn atomic_report<T: Serialize>(dir: &Dir, report: &Signed<T>) -> anyhow::Result<()> {
     let bytes = serde_json::to_vec(report)?;
     ensure!(bytes.len() <= MAX_JSON, "report too large");
@@ -122,6 +143,10 @@ fn atomic_report<T: Serialize>(dir: &Dir, report: &Signed<T>) -> anyhow::Result<
         )?;
         file.write_all(&bytes)?;
         file.sync_all()?;
+        drop(file);
+        #[cfg(windows)]
+        replace_response_windows(dir, &name, thread::sleep)?;
+        #[cfg(not(windows))]
         dir.rename(&name, dir, "response.json")?;
         Ok(())
     })();
@@ -644,6 +669,45 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(windows)]
+    fn signed_report_replacement_recovers_when_reader_releases_destination() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let dir = Dir::open_ambient_dir(root.path(), ambient_authority()).unwrap();
+        let key = SecretKey::generate();
+        let old = sign(&key, REPORT_DOMAIN, 1).unwrap();
+        let new = sign(&key, REPORT_DOMAIN, 2).unwrap();
+        atomic_report(&dir, &old).unwrap();
+        let response = root.path().join("response.json");
+        let mut reader = Some(
+            fs::OpenOptions::new()
+                .read(true)
+                .share_mode(3)
+                .open(&response)
+                .unwrap(),
+        );
+        dir.write("incoming", serde_json::to_vec(&new).unwrap())
+            .unwrap();
+        let denied = dir.rename("incoming", &dir, "response.json").unwrap_err();
+        assert!(crate::state::windows_replace_delay(&denied, 0).is_some());
+        let mut waits = 0;
+        replace_response_windows(&dir, "incoming", |_| {
+            waits += 1;
+            let prior: Signed<u64> = read_bounded(&response).unwrap();
+            assert_eq!(prior.payload, 1);
+            verify(key.public(), REPORT_DOMAIN, &prior).unwrap();
+            drop(reader.take());
+        })
+        .unwrap();
+        assert_eq!(waits, 1);
+        let final_report: Signed<u64> = read_bounded(&response).unwrap();
+        assert_eq!(final_report.payload, 2);
+        verify(key.public(), REPORT_DOMAIN, &final_report).unwrap();
+    }
+
     fn job(session: &str, seq: u64) -> Job {
         Job {
             version: 1,
