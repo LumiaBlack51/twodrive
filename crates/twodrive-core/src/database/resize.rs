@@ -92,11 +92,11 @@ impl PathResize<'_> {
 
     /// Publish only the claimed generation. An older in-flight upload can
     /// advance its ETag (or bind its first cloud ID) while the file is synced.
-    pub fn finish(self, writer_open: bool) -> anyhow::Result<()> {
+    pub fn finish(&self, writer_open: bool) -> anyhow::Result<()> {
         self.complete(writer_open, false)
     }
 
-    fn complete(self, writer_open: bool, restore: bool) -> anyhow::Result<()> {
+    fn complete(&self, writer_open: bool, restore: bool) -> anyhow::Result<()> {
         let m = &self.record.metadata;
         let now = now_unix();
         let reset = self.state == FileState::Incomplete && self.size == 0;
@@ -126,7 +126,7 @@ impl PathResize<'_> {
             |row| row.get(0),
         )?;
         anyhow::ensure!(owned, "truncate target changed before publication");
-        if restore {
+        let changed = if restore {
             tx.execute(
                 "UPDATE files SET state=CASE
                     WHEN ?1 IN ('cached','pinned') AND ?2 IS NOT NULL THEN
@@ -142,7 +142,7 @@ impl PathResize<'_> {
                     self.record.cache_accessed_unix,
                     m.remote_id
                 ],
-            )?;
+            )?
         } else {
             tx.execute(
                 "UPDATE files SET size=?1, modified_unix=?2, upload_after=?3, upload_retry_seconds=0,
@@ -155,8 +155,9 @@ impl PathResize<'_> {
                 params![i64::try_from(self.size)?, now,
                     if closed { super::periodic::office_upload_after(&m.path, self.size, now) } else { None },
                     closed, writer_open, m.remote_id, local, reset],
-            )?;
-        }
+            )?
+        };
+        anyhow::ensure!(changed == 1, "truncate target was not updated");
         tx.commit()?;
         Ok(())
     }

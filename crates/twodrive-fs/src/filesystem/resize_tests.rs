@@ -132,6 +132,8 @@ fn path_resize_rejects_replaced_inode_or_metadata() {
         });
         assert!(result.is_err());
         let current = db.get_by_path(PATH).unwrap().unwrap();
+        assert!(!cache.with_added_extension("twodrive-incomplete").exists());
+        assert!(!other.with_added_extension("twodrive-incomplete").exists());
         assert_eq!(
             fs::read(current.cache_path.unwrap()).unwrap(),
             b"replacement"
@@ -504,4 +506,156 @@ fn failed_path_sync_does_not_replace_a_cloud_file_with_a_fresh_empty_cache() {
         0
     );
     assert!(!test.fs.upload_pool.sender.pending.lock().unwrap()["upload:file-readme"]);
+}
+
+#[test]
+fn failed_resize_publication_preserves_online_file() {
+    check_resize_publication(true, false, false);
+}
+
+#[test]
+fn failed_resize_publication_cannot_upload_after_restart() {
+    check_resize_publication(false, false, false);
+}
+
+#[test]
+fn failed_resize_publication_cannot_upload_on_writer_close() {
+    check_resize_publication(false, true, false);
+}
+
+#[test]
+fn failed_resize_publication_survives_unavailable_rollback_and_failure_record() {
+    check_resize_publication(true, false, true);
+    check_resize_publication(false, false, true);
+    check_resize_publication(false, true, true);
+}
+
+fn check_resize_publication(cold: bool, open: bool, reject_all: bool) {
+    let mut test = TestFs::new(&format!("publish-{cold}-{open}-{reject_all}"));
+    let ino = test.fs.inodes.ino_for_path(PATH).unwrap();
+    let db = Database::new(test.fs.db.path());
+    let original = db.get_by_path(PATH).unwrap().unwrap();
+    let remote = test.fs.backend.download("file-readme").unwrap();
+    assert!(original.cache_path.is_none());
+    let expected: &[u8] = if cold { b"" } else { b"NEW!!" };
+    if !cold {
+        let cache = test.fs.ensure_cached(&original).unwrap();
+        fs::write(cache, b"NEW!!extra").unwrap();
+        db.mark_dirty_with_size("file-readme", 10).unwrap();
+    }
+    test.fs
+        .upload_pool
+        .sender
+        .pending
+        .lock()
+        .unwrap()
+        .insert("upload:file-readme".into(), false);
+    let writer = open.then(|| {
+        let row = db.get_by_path(PATH).unwrap().unwrap();
+        let (_, fh, _) = test.fs.create_overwrite_upload(row, false).unwrap();
+        test.fs.change_handle_bytes(fh, 0, Some(b"NEW!!")).unwrap();
+        fh
+    });
+    let conn = rusqlite::Connection::open(db.path()).unwrap();
+    let condition = if reject_all {
+        "NEW.size != OLD.size OR NEW.state != OLD.state"
+    } else {
+        "NEW.size != OLD.size AND NEW.state != 'incomplete'"
+    };
+    conn.execute_batch(&format!(
+        "CREATE TRIGGER reject_resize BEFORE UPDATE ON files
+         WHEN OLD.remote_id='file-readme' AND OLD.state='writing' AND ({condition})
+         BEGIN SELECT RAISE(ABORT, 'resize publication failed'); END;"
+    ))
+    .unwrap();
+    let err = test
+        .fs
+        .truncate_without_handle(ino, expected.len() as u64)
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("resize publication failed"));
+    conn.execute_batch("DROP TRIGGER reject_resize").unwrap();
+    let failed = db.get_by_path(PATH).unwrap().unwrap();
+    let marker = failed
+        .cache_path
+        .map(|cache| cache.with_added_extension("twodrive-incomplete"));
+    assert_eq!(
+        marker.as_ref().is_some_and(|path| path.exists()),
+        reject_all
+    );
+    if let Some(fh) = writer {
+        test.fs.queue_upload_handle(fh).unwrap();
+        test.fs.write_handles.remove(&fh);
+    }
+    let reopened = Database::new(db.path());
+    recover_interrupted_writes(&reopened).unwrap();
+    assert_eq!(
+        recover_dirty_uploads(&reopened, test.fs.backend.as_ref()).unwrap(),
+        0
+    );
+    assert_eq!(test.fs.backend.download("file-readme").unwrap(), remote);
+    assert!(!test.fs.upload_pool.sender.pending.lock().unwrap()["upload:file-readme"]);
+    assert!(!marker.is_some_and(|path| path.exists()));
+    let row = reopened.get_by_path(PATH).unwrap().unwrap();
+    if cold && !reject_all {
+        assert_eq!(row.state, original.state);
+        assert_eq!(row.metadata.size, original.metadata.size);
+        assert_eq!(row.metadata.etag, original.metadata.etag);
+        assert!(row.cache_path.is_none());
+        return;
+    }
+    assert_eq!(row.state, FileState::Incomplete);
+    assert_eq!(row.metadata.size, expected.len() as u64);
+    assert_eq!(reopened.prune_cache(0).unwrap(), 0);
+    assert_eq!(
+        fs::read(row.cache_path.as_ref().unwrap()).unwrap(),
+        expected
+    );
+    let (_, fh, _) = test.fs.create_overwrite_upload(row, true).unwrap();
+    test.fs
+        .change_handle_bytes(fh, 0, Some(b"complete"))
+        .unwrap();
+    test.fs.queue_upload_handle(fh).unwrap();
+    test.fs.write_handles.remove(&fh);
+    assert_eq!(
+        recover_dirty_uploads(&reopened, test.fs.backend.as_ref()).unwrap(),
+        1
+    );
+    assert_eq!(
+        test.fs.backend.download("file-readme").unwrap(),
+        b"complete"
+    );
+}
+
+#[test]
+fn failed_resize_publication_without_byte_changes_preserves_the_prior_edit() {
+    let (mut test, ino, db, _) = dirty_file("publish-noop");
+    test.fs
+        .upload_pool
+        .sender
+        .pending
+        .lock()
+        .unwrap()
+        .insert("upload:file-readme".into(), false);
+    // A successful SQL execution affecting no rows is not a publication.
+    let conn = rusqlite::Connection::open(db.path()).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER ignore_resize BEFORE UPDATE OF size ON files
+         WHEN OLD.remote_id='file-readme' AND OLD.state='writing'
+         BEGIN SELECT RAISE(IGNORE); END;",
+    )
+    .unwrap();
+    assert!(test.fs.truncate_without_handle(ino, 10).is_err());
+    conn.execute_batch("DROP TRIGGER ignore_resize").unwrap();
+    assert_eq!(
+        db.get_by_path(PATH).unwrap().unwrap().state,
+        FileState::Dirty
+    );
+    assert_eq!(
+        recover_dirty_uploads(&db, test.fs.backend.as_ref()).unwrap(),
+        1
+    );
+    assert_eq!(
+        test.fs.backend.download("file-readme").unwrap(),
+        b"NEW!!extra"
+    );
 }

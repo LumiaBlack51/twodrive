@@ -1,5 +1,6 @@
 use notify::{RecursiveMode, Watcher};
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -21,7 +22,7 @@ use uploads::retry_known_folder_uploads;
 mod rate;
 mod state;
 mod store;
-use state::KnownFolderState;
+use state::{KnownFolderRoot, KnownFolderState};
 mod activity;
 
 pub(crate) fn start_known_folder_sync(paths: AppPaths) {
@@ -47,6 +48,72 @@ pub(crate) fn start_known_folder_sync(paths: AppPaths) {
             eprintln!("twodrive: known folder sync stopped: {err:#}");
         }
     });
+}
+
+fn watch_known_folder(watcher: &mut impl Watcher, path: &Path) -> bool {
+    if let Err(err) = watcher.watch(path, RecursiveMode::Recursive) {
+        // Linux can stop recursive registration at an unreadable child,
+        // leaving later siblings without watches.
+        eprintln!(
+            "twodrive: incomplete watch for {}, will retry and scan: {err}",
+            path.display()
+        );
+        return false;
+    }
+    true
+}
+
+// notify can silently miss a directory moved into the tree without read
+// permissions. Reattach when it becomes accessible, then close the event gap.
+fn repair_watches(
+    watcher: &mut impl Watcher,
+    ready: &[KnownFolderRoot],
+    state: &mut KnownFolderState,
+) -> HashSet<PathBuf> {
+    let mut rescan = HashSet::new();
+    for (root, path) in std::mem::take(&mut state.watch_repairs) {
+        if !ready.contains(&root) {
+            state.watch_repairs.insert((root, path));
+            continue;
+        }
+        match scan::source_entry(&root, &path) {
+            Ok(Some(metadata)) if metadata.is_dir() => {
+                rescan.insert(path.clone());
+                if !watch_known_folder(watcher, &path) {
+                    state.watch_repairs.insert((root, path));
+                }
+            }
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                state.watch_repairs.insert((root, path));
+            }
+            _ => {}
+        }
+    }
+    rescan
+}
+
+fn initialize_baseline(
+    paths: &AppPaths,
+    config: &Config,
+    roots: &[KnownFolderRoot],
+    state: &mut KnownFolderState,
+) -> anyhow::Result<()> {
+    // On restart, only the missed subtrees need a baseline. Repeating it on
+    // healthy roots would swallow files added while the daemon was down.
+    if state.baseline_initialized || state.scan_errors.values().any(Option::is_some) {
+        return Ok(());
+    }
+    for root in roots {
+        baseline_known_folder_path(config, root, state)?;
+    }
+    state.baseline_initialized = !state.scan_errors.values().any(Option::is_some);
+    state.save(&paths.data_dir)?;
+    eprintln!(
+        "twodrive: known folder baseline has {} files, {} scans pending",
+        state.files.len(),
+        state.scan_errors.len()
+    );
+    Ok(())
 }
 
 fn run_known_folder_sync(paths: AppPaths, config: Config) -> anyhow::Result<()> {
@@ -77,8 +144,11 @@ fn run_known_folder_sync(paths: AppPaths, config: Config) -> anyhow::Result<()> 
         events::enqueue_watch_event(&tx, &watch_overflow, &watch_roots, &watch_config, event);
     })?;
     for root in &roots {
-        if root.local.exists() {
-            watcher.watch(&root.local, RecursiveMode::Recursive)?;
+        if !watch_known_folder(&mut watcher, &root.local) {
+            state
+                .watch_repairs
+                .insert((root.clone(), root.local.clone()));
+        } else {
             eprintln!(
                 "twodrive: watching known folder {} -> {}",
                 root.local.display(),
@@ -88,18 +158,7 @@ fn run_known_folder_sync(paths: AppPaths, config: Config) -> anyhow::Result<()> 
     }
 
     retry_known_folder_uploads(&paths, &backend, &db, &config, &mut state)?;
-
-    if !state.baseline_initialized {
-        for root in &roots {
-            baseline_known_folder_path(&config, root, &mut state)?;
-        }
-        state.baseline_initialized = true;
-        state.save(&paths.data_dir)?;
-        eprintln!(
-            "twodrive: initialized known folder baseline with {} files",
-            state.files.len()
-        );
-    }
+    initialize_baseline(&paths, &config, &roots, &mut state)?;
 
     if config.known_folders.startup_scan {
         for root in &roots {
@@ -110,6 +169,7 @@ fn run_known_folder_sync(paths: AppPaths, config: Config) -> anyhow::Result<()> 
     let mut pending = HashSet::new();
     let mut last_scan = Instant::now();
     let mut last_retry = Instant::now();
+    let mut last_repair = Instant::now();
     loop {
         // Dropped event payloads are replaced with a scan, including when the
         // periodic rescan is disabled. Never block the OS watcher on uploads.
@@ -126,6 +186,19 @@ fn run_known_folder_sync(paths: AppPaths, config: Config) -> anyhow::Result<()> 
         if last_retry.elapsed() >= retry_after {
             retry_known_folder_uploads(&paths, &backend, &db, &config, &mut state)?;
             last_retry = Instant::now();
+        }
+        if last_repair.elapsed() >= Duration::from_secs(60) {
+            scan::retry_failed_scans(&paths, &backend, &db, &config, &roots, &mut state)?;
+            if !state.watch_repairs.is_empty() {
+                let ready = configured_known_folders(&config, &paths)?;
+                let rescan = repair_watches(&mut watcher, &ready, &mut state);
+                if !rescan.is_empty() {
+                    sync_known_folder_paths(
+                        &paths, &backend, &db, &config, &roots, &rescan, &mut state,
+                    )?;
+                }
+            }
+            last_repair = Instant::now();
         }
         let wake_interval = rescan_interval.unwrap_or(retry_after).min(retry_after);
         match recv_watch_wake(&rx, Some(wake_interval)) {

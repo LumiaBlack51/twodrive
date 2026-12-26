@@ -695,13 +695,33 @@ impl<B: CloudBackend> TwoDriveFs<B> {
             Ok(())
         })();
         check_file()?;
-        if let Err(err) = result {
+        let writer_open = self.write_handles.values().any(|h| {
+            h.record_remote_id == record.metadata.remote_id
+                && h.cache_path == cache_path
+                && h.changed
+                && !h.unlinked
+                && !h.uploaded
+        });
+        // A synced cache is still a failed save if publishing its metadata
+        // fails. Keep the cache and snapshot locks through failure handling.
+        if let Err(err) = result.and_then(|()| claim.finish(writer_open)) {
+            check_file()?;
             // Both set_len and the Office transaction only change bytes if the
             // logical length changes. A fresh zero cache has no previous local
             // content and must not replace an online-only file on failure.
             let current = crate::office::handle_size(&cache_path, &file, office.as_ref()).ok();
             if current == Some(before) {
-                claim.restore()?;
+                let restored = claim.restore();
+                if fresh && restored.is_err() {
+                    // An attached empty cache would look like an interrupted
+                    // save at startup. Block it even if rollback also failed.
+                    self.db.mark_incomplete_write(
+                        &record.metadata.remote_id,
+                        &cache_path,
+                        current,
+                    )?;
+                }
+                restored?;
                 if fresh {
                     drop(file);
                     let _ = self.db.remove_unreferenced_cache(&cache_path);
@@ -717,14 +737,6 @@ impl<B: CloudBackend> TwoDriveFs<B> {
             }
             return Err(err);
         }
-        let writer_open = self.write_handles.values().any(|h| {
-            h.record_remote_id == record.metadata.remote_id
-                && h.cache_path == cache_path
-                && h.changed
-                && !h.unlinked
-                && !h.uploaded
-        });
-        claim.finish(writer_open)?;
         self.inodes.replace_size(ino, size);
         #[cfg(test)]
         step(ResizeStep::Committed)?;
