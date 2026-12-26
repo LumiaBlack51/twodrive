@@ -10,6 +10,7 @@ use std::time::Duration;
 use twodrive_backend::{CloudBackend, GraphBackend, MockBackend};
 use twodrive_core::{AppPaths, Config, Database};
 
+use crate::directory_requests::DirectoryRequests;
 use crate::filesystem::TwoDriveFs;
 use crate::metadata::{sync_delta_checked, sync_metadata};
 use crate::recovery::{enqueue_recovery, recover_interrupted_writes};
@@ -37,7 +38,7 @@ pub fn mount_mock(paths: AppPaths) -> anyhow::Result<()> {
         backend,
         upload_concurrency,
         config.cache_retain_seconds()?,
-        false,
+        None,
     )?;
     Ok(())
 }
@@ -63,7 +64,7 @@ pub fn mount_graph(paths: AppPaths) -> anyhow::Result<()> {
         backend,
         upload_concurrency,
         config.cache_retain_seconds()?,
-        false,
+        None,
     )
 }
 
@@ -74,6 +75,24 @@ pub fn mount_backend<B: CloudBackend>(
     backend: B,
     upload_concurrency: usize,
 ) -> anyhow::Result<()> {
+    mount_backend_with_directory_requests(
+        mount_dir,
+        db,
+        cache_dir,
+        backend,
+        upload_concurrency,
+        DirectoryRequests::default(),
+    )
+}
+
+pub fn mount_backend_with_directory_requests<B: CloudBackend>(
+    mount_dir: PathBuf,
+    db: Database,
+    cache_dir: PathBuf,
+    backend: B,
+    upload_concurrency: usize,
+    requests: DirectoryRequests,
+) -> anyhow::Result<()> {
     mount_backend_with_retention(
         mount_dir,
         db,
@@ -81,7 +100,7 @@ pub fn mount_backend<B: CloudBackend>(
         backend,
         upload_concurrency,
         Config::default().cache_retain_seconds()?,
-        true,
+        Some(requests),
     )
 }
 
@@ -92,7 +111,7 @@ fn mount_backend_with_retention<B: CloudBackend>(
     backend: B,
     upload_concurrency: usize,
     retain_seconds: i64,
-    desktop_controls: bool,
+    directory_requests: Option<DirectoryRequests>,
 ) -> anyhow::Result<()> {
     // No live handles exist yet; reconcile the durable local cache before serving requests.
     recover_interrupted_writes(&db)?;
@@ -100,7 +119,9 @@ fn mount_backend_with_retention<B: CloudBackend>(
     let mut fs =
         TwoDriveFs::new_with_upload_concurrency(db, cache_dir, backend, upload_concurrency)?;
     let (signal_tx, signal_rx) = mpsc::sync_channel(1);
-    if desktop_controls {
+    let desktop_controls = directory_requests.is_some();
+    if let Some(requests) = directory_requests {
+        fs = fs.with_directory_requests(requests);
         fs.cache_controls = Some(crate::cache_controls::CacheControls::new(
             fs.db.clone(),
             recovery_cache.clone(),

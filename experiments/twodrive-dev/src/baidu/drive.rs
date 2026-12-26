@@ -518,6 +518,11 @@ impl CloudBackend for BaiduDrive {
     fn is_conflict_error(&self, error: &anyhow::Error) -> bool {
         error.is::<crate::provider_guard::VersionConflict>()
     }
+    fn same_file_identity(&self, previous: &str, current: &str) -> bool {
+        // decode checks the account and login binding on both snapshots.
+        matches!((self.decode(previous), self.decode(current)),
+            (Ok(a), Ok(b)) if !a.directory && !b.directory && a.id != 0 && a.id == b.id)
+    }
     fn list_all(&self) -> anyhow::Result<Vec<MetadataEntry>> {
         let mut queue = VecDeque::from(["/".to_owned()]);
         let mut seen = HashSet::new();

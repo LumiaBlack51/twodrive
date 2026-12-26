@@ -3,7 +3,12 @@ use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, sync::mpsc, thread, time::Duration};
 use twodrive_core::Database;
 use twodrive_dev::{model::CloudBackend, state::State};
-use twodrive_fs::{TwoDriveFs, mount_backend, sync_delta_metadata};
+use twodrive_fs::{
+    DirectoryRequests, TwoDriveFs, mount_backend_with_directory_requests, sync_delta_metadata,
+};
+
+#[path = "mount_sleep.rs"]
+mod mount_sleep;
 
 #[derive(Serialize, Deserialize, PartialEq)]
 struct Binding {
@@ -50,13 +55,17 @@ pub fn mount<B: CloudBackend + Clone>(
     twodrive_dev::state::private_dir(&cache)?;
     let db = Database::new(state.dir.join("mount.sqlite3"));
     db.init()?;
+    let requests = DirectoryRequests::default();
+    let _sleep = backend
+        .uses_directory_metadata()
+        .then(|| mount_sleep::Monitor::start(requests.clone()));
     if writable {
         // The writable mount already refreshes metadata on its recovery thread.
         // Serving the local cache must not wait for a complete cloud scan.
-        return mount_backend(target, db, cache, backend, 4);
+        return mount_backend_with_directory_requests(target, db, cache, backend, 4, requests);
     }
     sync_delta_metadata(&db, &backend)?;
-    let fs = TwoDriveFs::new(db.clone(), cache, backend.clone())?;
+    let fs = TwoDriveFs::new(db.clone(), cache, backend.clone())?.with_directory_requests(requests);
     let (stop, stopped) = mpsc::channel();
     let refresh = thread::spawn(move || {
         while let Err(mpsc::RecvTimeoutError::Timeout) =

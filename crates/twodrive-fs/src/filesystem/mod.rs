@@ -21,6 +21,7 @@ use crate::cache_io::{
     sanitize_cache_name, unique_suffix, write_slice,
 };
 use crate::conflicts::record_upload_etag;
+use crate::directory_requests::{DirectoryReply, DirectoryRequests};
 use crate::hydration::{hydrate_generation, hydrate_record};
 use crate::inodes::{InodeTable, attr_for_record, file_type, root_attr, unlinked_file_attr};
 use crate::probes::{is_gio_metadata_probe, request_process_identity, should_defer_hydration};
@@ -36,6 +37,7 @@ pub struct TwoDriveFs<B: CloudBackend> {
     pub(crate) refresh_signal: Option<std::sync::mpsc::SyncSender<()>>,
     read_pool: ReadPool,
     directory_pool: ReadPool,
+    directory_requests: DirectoryRequests,
     directory_refresh: Option<Arc<crate::directory_refresh::DirectoryRefresh<B>>>,
     directory_events: std::sync::mpsc::Receiver<DirectoryEvent>,
     directory_sender: std::sync::mpsc::Sender<DirectoryEvent>,
@@ -84,6 +86,7 @@ impl<B: CloudBackend> TwoDriveFs<B> {
             refresh_signal: None,
             read_pool: ReadPool::new(),
             directory_pool: ReadPool::new(),
+            directory_requests: DirectoryRequests::default(),
             directory_refresh,
             directory_sender,
             directory_events,
@@ -96,28 +99,43 @@ impl<B: CloudBackend> TwoDriveFs<B> {
         })
     }
 
+    pub fn with_directory_requests(mut self, requests: DirectoryRequests) -> Self {
+        self.directory_requests = requests;
+        self
+    }
+
     fn import_directory_events(&mut self) {
         while let Ok(event) = self.directory_events.try_recv() {
             match event {
-                DirectoryEvent::Lookup(ino, record) => {
-                    // The directory worker can finish before a replacement
-                    // but its event can arrive after the old inode retired.
-                    if let Ok(Some(current)) = self.db.get_by_path(&record.metadata.path)
-                        && current.metadata.remote_id == record.metadata.remote_id
+                DirectoryEvent::Lookup { slot, path } => {
+                    if let Ok(Some(current)) = self.db.get_by_path(&path)
+                        && self.inodes.path_for_ino(slot.parent)
+                            == Some(current.metadata.parent_path.as_str())
+                        && slot.claim(&current.metadata.remote_id)
                     {
-                        self.inodes.complete_lookup(ino, current);
+                        self.inodes.bind_reserved_lookup(&slot, current);
                     }
                 }
                 DirectoryEvent::Snapshot {
                     ino,
                     path,
                     fh,
+                    revision,
                     records,
                 } => {
                     if self.inodes.path_for_ino(ino) == Some(path.as_str()) {
-                        self.inodes.refresh_children(&path, records);
+                        if self.inodes.revision == revision {
+                            self.inodes.refresh_children(&path, records);
+                        } else {
+                            // A local mutation may have superseded the worker's
+                            // list. Re-read SQLite, never the network.
+                            self.refresh_child_records(&path);
+                        }
+                        self.save_directory_snapshot(ino, &path, fh);
+                    } else {
+                        // An old open cannot populate the replacement's subtree.
+                        self.directory_handles.insert(fh, Vec::new());
                     }
-                    self.store_directory_snapshot(fh, ino, &path);
                 }
             }
         }
@@ -191,24 +209,24 @@ impl<B: CloudBackend> TwoDriveFs<B> {
         self.refresh_child_records(&path);
         let fh = self.next_fh;
         self.next_fh += 1;
-        self.store_directory_snapshot(fh, ino, &path);
+        self.save_directory_snapshot(ino, &path, fh);
         Some(fh)
     }
 
-    fn store_directory_snapshot(&mut self, fh: u64, ino: u64, path: &str) {
+    fn save_directory_snapshot(&mut self, ino: u64, path: &str, fh: u64) {
         let mut entries = vec![
-            (ino, FileType::Directory, ".".to_string()),
+            (ino, FileType::Directory, ".".into()),
             (
                 self.inodes.parent_ino(path).unwrap_or(ROOT_INO),
                 FileType::Directory,
-                "..".to_string(),
+                "..".into(),
             ),
         ];
         entries.extend(
             self.inodes
                 .children_for_ino(ino)
                 .into_iter()
-                .map(|(ino, record)| (ino, file_type(&record.metadata), record.metadata.name)),
+                .map(|(ino, r)| (ino, file_type(&r.metadata), r.metadata.name)),
         );
         // readdir uses this immutable snapshot, independent of subsequent
         // refreshes. Its entries do not count as kernel lookups.
@@ -273,11 +291,15 @@ impl<B: CloudBackend> TwoDriveFs<B> {
     }
 }
 enum DirectoryEvent {
-    Lookup(u64, FileRecord),
+    Lookup {
+        slot: Arc<crate::inodes::LookupReservation>,
+        path: String,
+    },
     Snapshot {
         ino: u64,
         path: String,
         fh: u64,
+        revision: u64,
         records: Vec<FileRecord>,
     },
 }

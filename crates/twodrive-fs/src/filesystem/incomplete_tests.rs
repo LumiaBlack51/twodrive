@@ -23,6 +23,84 @@ fn interrupted(name: &str) -> (TestFs, u64, PathBuf) {
 }
 
 #[test]
+fn claimed_overwrite_cannot_upload_a_later_failed_save() {
+    let mut test = TestFs::new("failed-overwrite-during-upload");
+    let db = Database::new(test.fs.db.path());
+    let id = "file-readme";
+    let row = db.get_by_remote_id(id).unwrap().unwrap();
+    let cache = test.fs.ensure_cached(&row).unwrap();
+    fs::write(&cache, b"abcdef").unwrap();
+    db.mark_dirty_with_size(id, 6).unwrap();
+    let saved = db.get_by_remote_id(id).unwrap().unwrap();
+    assert_eq!(saved.cloud_remote_id.as_deref(), Some(id));
+    let (backend, release) = ConcurrentBackend::with_blocked_first_upload();
+    thread::scope(|scope| {
+        let worker =
+            scope.spawn(|| recover_dirty_record(&db, &backend, saved, &mut |_, _| Ok(())).unwrap());
+        // The provider has the source path but has not read a byte yet.
+        backend.wait_for_upload();
+        let current = db.get_by_remote_id(id).unwrap().unwrap();
+        assert_eq!(current.state, FileState::Uploading);
+        let (_, fh, _) = test.fs.create_overwrite_upload(current, false).unwrap();
+        test.fs.change_handle_bytes(fh, 0, Some(b"XY")).unwrap();
+        assert!(
+            test.fs
+                .change_handle_bytes(fh, i64::MAX as u64, Some(b"z"))
+                .is_err()
+        );
+        test.fs.queue_upload_handle(fh).unwrap();
+        test.fs.write_handles.remove(&fh);
+        assert_eq!(
+            db.get_by_remote_id(id).unwrap().unwrap().state,
+            FileState::Incomplete
+        );
+        release.send(()).unwrap();
+        assert!(worker.join().unwrap());
+    });
+    assert_eq!(backend.download(id).unwrap(), b"abcdef");
+    assert_eq!(fs::read(&cache).unwrap(), b"XYcdef");
+    assert_eq!(
+        db.get_by_remote_id(id).unwrap().unwrap().state,
+        FileState::Incomplete
+    );
+}
+
+#[test]
+fn overwrite_snapshot_rechecks_the_generation_and_removes_staging_files() {
+    let test = TestFs::new("reopened-before-snapshot");
+    let db = &test.fs.db;
+    let id = "file-readme";
+    let row = db.get_by_remote_id(id).unwrap().unwrap();
+    let cache = test.fs.ensure_cached(&row).unwrap();
+    fs::write(&cache, b"abcdef").unwrap();
+    db.mark_dirty_with_size(id, 6).unwrap();
+    let saved = db.get_by_remote_id(id).unwrap().unwrap();
+    assert!(db.begin_upload(&saved).unwrap());
+    let source = fs::File::open(&cache).unwrap();
+    let stage = || crate::create_upload::overwrite_snapshot(db, &saved, &cache, &source);
+    let entries = || fs::read_dir(cache.parent().unwrap()).unwrap().count();
+    let count = entries();
+    let snapshot = stage().unwrap();
+    assert_eq!(
+        fs::metadata(&snapshot).unwrap().modified().unwrap(),
+        source.metadata().unwrap().modified().unwrap()
+    );
+    assert!(db.begin_cached_write(&saved).unwrap());
+    fs::write(&cache, b"ABCDEF").unwrap();
+    assert_eq!(fs::read(&snapshot).unwrap(), b"abcdef");
+    drop(snapshot);
+    assert_eq!(entries(), count);
+    // The next attempted copy sees stable bytes of the same length, but
+    // they now belong to the open writer, not to the claimed generation.
+    assert!(stage().is_err());
+    assert_eq!(entries(), count);
+    assert_eq!(
+        db.get_by_remote_id(id).unwrap().unwrap().state,
+        FileState::Writing
+    );
+}
+
+#[test]
 fn explicit_write_error_survives_successful_sync_and_last_close() {
     let (mut test, fh, cache) = interrupted("failed-close");
     test.fs.sync_handle(fh, false).unwrap();

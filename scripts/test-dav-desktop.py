@@ -269,20 +269,53 @@ def run(args):
             report['checks']['picked_root_and_nested_directory_excluded'] = True
             engine.call('disconnect')
             manifest_file=root/'client/backup-verification/manifest.json'
-            manifest=json.loads(manifest_file.read_text())
-            record=manifest['files'][remote+'/backup/sample.txt']
-            record['intent']=hashlib.sha256(b'first backup version').hexdigest()
-            record['hash']='';record['etag']=None;record['fingerprint']=''
-            manifest_file.write_text(json.dumps(manifest))
-            engine.call('connect',{'id':profile['id']})
-            deadline=time.monotonic()+45
+            baseline = json.loads(manifest_file.read_text())
+            dest = remote+'/backup/sample.txt'
+            original = baseline['files'][dest]
+            assert original.get('remote_id') and original['etag']
+            # A legacy intent could have been written *before* a rejected
+            # preflight. Equal bytes alone must never authorize replacement.
+            legacy = json.loads(manifest_file.read_text())
+            record = legacy['files'][dest]
+            record.update(intent=original['hash'], hash='', etag=None, fingerprint='')
+            record.pop('remote_id')
+            manifest_file.write_text(json.dumps(legacy))
+            engine.call('connect', {'id':profile['id']})
+            deadline = time.monotonic()+45
             while True:
-                manifest=json.loads(manifest_file.read_text())
-                record=manifest['files'][remote+'/backup/sample.txt']
-                if record.get('intent') is None and record['hash']==hashlib.sha256(b'first backup version').hexdigest(): break
-                assert time.monotonic()<deadline, 'ambiguous upload was not reconciled'
-                time.sleep(.5)
-            wait_backup(b'first backup version')
+                outcome = engine.call('status')['backup']
+                if outcome['state'] == 'error':
+                    break
+                assert time.monotonic()<deadline, 'ambiguous create was not refused'
+                time.sleep(.2)
+            assert outcome['confirmed_files'] == 0
+            assert not any(row['path'] == dest for row in outcome['recent'])
+            engine.call('disconnect')
+            unresolved = json.loads(manifest_file.read_text())['files'][dest]
+            assert unresolved['intent'] == original['hash'] and not unresolved['etag']
+            report['checks']['backup_no_adoption_by_hash_alone'] = True
+
+            # Simulate a lost response to a conditional update of the known ID.
+            # Preserve the true old version, then rewind only its receipt.
+            manifest_file.write_text(json.dumps(baseline))
+            changed = b'committed conditional update'
+            (backup_source/'sample.txt').write_bytes(changed)
+            engine.call('connect', {'id':profile['id']})
+            wait_backup(changed)
+            wait_completed_scan()
+            engine.call('disconnect')
+            committed = json.loads(manifest_file.read_text())['files'][dest]
+            assert committed['remote_id'] == original['remote_id']
+            assert committed['etag'] != original['etag']
+            original['intent'] = hashlib.sha256(changed).hexdigest()
+            manifest_file.write_text(json.dumps(baseline))
+            engine.call('connect', {'id':profile['id']})
+            wait_backup(changed)
+            wait_completed_scan()
+            recovered = json.loads(manifest_file.read_text())['files'][dest]
+            assert recovered.get('intent') is None and recovered['hash'] == original['intent']
+            assert recovered['remote_id'] == committed['remote_id']
+            assert recovered['etag'] == committed['etag'], 'replayed an already committed update'
             report['checks']['backup_committed_upload_recovery_by_hash'] = True
             for occupied in [excluded_root, nested]:
                 (occupied/'never-upload.txt').unlink()

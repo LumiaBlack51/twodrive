@@ -16,7 +16,9 @@ repository = experiment.parents[1]
 checks = [
     ('desktop_connections.rs', r'backend\s*\.\s*download_path_to\(path,', 'backend.download_to(path,',
      'desktop::tests::ipc_file_service_works_with_non_dav_opaque_ids'),
-    ('desktop_backup.rs', r'backend\s*\.\s*download_path_to\(dest,', 'backend.download_to(dest,',
+    # Regress only the original-path receipt check, not independent versions.
+    ('desktop_backup.rs', r'let\s+size\s*=\s*backend\s*\.\s*download_to\(&entry\.remote_id,',
+     'let size = backend.download_to(&entry.path,',
      'desktop::backup::tests::backup_recovery_uses_opaque_ids_and_preserves_conflicts'),
 ]
 with tempfile.TemporaryDirectory(prefix='td-provider-old-') as directory:

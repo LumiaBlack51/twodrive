@@ -149,6 +149,32 @@ pub fn retain_secrets(p: &mut Profile, previous: Option<&Profile>, clear: bool) 
         p.options.clear();
     }
 }
+/// Compare the prepared fields because providers supply default roots and login paths.
+pub(super) fn same_profile_identity(p: &Profile, old: &Profile) -> anyhow::Result<bool> {
+    if old.id != p.id || old.kind != p.kind {
+        return Ok(false);
+    }
+    let d = descriptor(&p.kind)?;
+    Ok(d["identity_fields"].as_array().is_some_and(|fields| {
+        fields.iter().all(|f| {
+            f.as_str()
+                .is_some_and(|key| p.option(key) == old.option(key))
+        })
+    }))
+}
+
+/// Only save_backups may change the strategy. Called after matching identities.
+pub(super) fn retain_backup_strategy(p: &mut Profile, old: &Profile) -> anyhow::Result<()> {
+    let mode = old.option("backup_strategy");
+    let d = descriptor(&p.kind)?;
+    if d["capabilities"]["backup"] == true
+        && (mode == "replace"
+            || (mode == "versioned" && d["capabilities"]["versioned_backup"] == true))
+    {
+        p.options.insert("backup_strategy".into(), json!(mode));
+    }
+    Ok(())
+}
 pub fn public_profile(p: &Profile) -> Value {
     let mut value = json!({"id":p.id,"revision":p.revision,"name":p.name,"kind":p.kind,
         "writable":editable(p),"mount_path":p.mount_path,"network_route":p.network_route});

@@ -55,6 +55,14 @@ impl BaiduDrive {
                 Ok(())
             },
         )?;
+        // A revision changes the opaque snapshot (size and digest), but
+        // must still belong to the account and object we opened.
+        if let Some(before) = &expected {
+            ensure!(
+                self.decode(&before.remote_id)?.id == self.decode(&m.remote_id)?.id,
+                "百度保存后的文件身份已改变，恢复副本保留"
+            );
+        }
         recovery.verify(self, &m, &mut || progress(size, size))?;
         recovery.complete(path)?;
         Ok(m)

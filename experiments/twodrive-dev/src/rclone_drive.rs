@@ -1691,3 +1691,48 @@ mod tests {
 #[cfg(all(test, target_os = "linux"))]
 #[path = "rclone_drive/rename_tests.rs"]
 mod rename_tests;
+
+#[cfg(all(test, target_os = "linux", feature = "mount"))]
+#[test]
+fn icloud_snapshot_with_long_identity_hydrates_short_path() -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let (root, mut backend) = tests::fixture();
+    backend.binding = format!("icloud:{}:{}", "a".repeat(64), random_secret());
+    backend.state.save(
+        MANIFEST,
+        &Auth {
+            kind: "icloud".into(),
+            binding: backend.binding.clone(),
+            ready: true,
+        },
+    )?;
+    twodrive_core::private_file::write_secret(
+        &backend.state.dir.join(CONFIG),
+        &[HEADER, b"\nSYNTHETIC FIXTURE"].concat(),
+    )?;
+    let exe = root.path().join("synthetic-component");
+    fs::write(
+        &exe,
+        r#"#!/usr/bin/python3
+import sys
+if 'lsjson' in sys.argv:
+    print('[{"Name":"a","Path":"a","ID":"1","Size":1,"IsDir":false,"ModTime":"2026-11-26T00:00:00Z"}]')
+elif 'cat' in sys.argv:
+    sys.stdout.write("x")
+else:
+    sys.exit(1)
+"#,
+    )?;
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o700))?;
+    backend.exe = exe;
+    let db = twodrive_core::Database::new(root.path().join("review.sqlite3"));
+    db.init()?;
+    let generation = db.begin_directory_refresh("/")?;
+    let entries = backend.directory_metadata("/")?;
+    assert!(db.reconcile_directory_metadata("/", &entries, generation)?);
+    let record = db.get_by_path("/a")?.unwrap();
+    assert!(record.metadata.remote_id.len() > 255);
+    let cache = twodrive_fs::hydrate_record(&db, &root.path().join("cache"), &backend, &record)?;
+    assert_eq!(fs::read(cache)?, b"x");
+    Ok(())
+}

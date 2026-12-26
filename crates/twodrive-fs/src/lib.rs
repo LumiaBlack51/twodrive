@@ -9,6 +9,8 @@ mod create_upload;
 #[cfg(unix)]
 mod directory_refresh;
 #[cfg(unix)]
+mod directory_requests;
+#[cfg(unix)]
 mod filesystem;
 mod hydration;
 #[cfg(unix)]
@@ -25,11 +27,13 @@ mod recovery;
 mod upload_queue;
 
 #[cfg(unix)]
+pub use directory_requests::DirectoryRequests;
+#[cfg(unix)]
 pub use filesystem::TwoDriveFs;
 pub use hydration::{hydrate_pending_pins, hydrate_record, pin_path, unpin_path};
 pub use metadata::{sync_delta_metadata, sync_metadata};
 #[cfg(unix)]
-pub use mount::{mount_backend, mount_graph, mount_mock};
+pub use mount::{mount_backend, mount_backend_with_directory_requests, mount_graph, mount_mock};
 pub use recovery::{
     recover_dirty_uploads, recover_dirty_uploads_concurrent, recover_pending_deletes,
     recover_pending_metadata_operations,

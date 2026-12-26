@@ -8,6 +8,12 @@ pub trait CloudBackend: Send + Sync + 'static {
         crate::onedrive::is_conflict_error(error)
     }
 
+    /// Compare identities locally, without I/O. A versioned snapshot can change
+    /// only if the provider can prove both IDs refer to the same bound file.
+    fn same_file_identity(&self, previous: &str, current: &str) -> bool {
+        previous == current
+    }
+
     /// A missing data endpoint can require reconciliation of a bound upload.
     /// Authentication failures must not be mistaken for remote deletions.
     fn is_not_found_error(&self, error: &anyhow::Error) -> bool {

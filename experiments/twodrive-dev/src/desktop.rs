@@ -207,6 +207,12 @@ fn drain_errors(process: &mut Process, network: Arc<Diagnostics>) {
     }
 }
 
+enum CacheRequest {
+    Status,
+    Inspect,
+    Clear,
+}
+
 struct App {
     inactive: HashMap<String, connections::Parked>,
     jobs: connections::Jobs,
@@ -272,20 +278,41 @@ impl App {
     fn mount_state(&self, p: &Profile) -> PathBuf {
         self.state.dir.join(format!("mount-{}", p.id))
     }
+    fn ensure_profile_cache_resolved(&self, p: &Profile) -> anyhow::Result<()> {
+        let cache = self.cache_for(p, CacheRequest::Inspect)?;
+        ensure!(
+            cache["pending"] == 0 && cache["recovery_files"].as_u64().unwrap_or(0) == 0,
+            "此连接有待上传或恢复的缓存，请先处理后再切换账户或根目录、移除配置或退出登录"
+        );
+        Ok(())
+    }
     fn cache(&self, p: &Profile, clear: bool) -> anyhow::Result<Value> {
+        self.cache_for(
+            p,
+            if clear {
+                CacheRequest::Clear
+            } else {
+                CacheRequest::Status
+            },
+        )
+    }
+    fn cache_for(&self, p: &Profile, request: CacheRequest) -> anyhow::Result<Value> {
         let path = self.mount_state(p).join("mount.sqlite3");
-        if !path.exists() {
-            #[cfg(windows)]
-            return native_mount::cache_status(self, p);
-            #[cfg(all(target_os = "linux", feature = "mount"))]
-            if providers::uses_readonly_bridge(p) {
-                return native_mount::cache_status(self, p);
-            }
-            #[cfg(not(windows))]
+        if !path.try_exists()? {
+            // The former VFS can hold unsent changes before the first
+            // TwoDriveFS mount has created its SQLite database.
+            #[cfg(any(windows, all(target_os = "linux", feature = "mount")))]
+            return native_mount::profile_cache_status(self, p, request);
+            #[cfg(not(any(windows, all(target_os = "linux", feature = "mount"))))]
             return Ok(json!({"bytes":0,"pending":0,"released":0}));
         }
-        let db = Database::new(path);
-        db.init()?;
+        let db = if matches!(request, CacheRequest::Status) {
+            Database::for_cache_status(path)
+        } else {
+            let db = Database::new(path);
+            db.init()?;
+            db
+        };
         let deletes = db.pending_deletes()?;
         let deferred = deletes
             .iter()
@@ -309,7 +336,11 @@ impl App {
             .filter(|d| !d.retry_due(twodrive_core::now_unix()))
             .map(|d| d.next_retry_unix)
             .min();
-        let released = if clear { db.prune_cache(0)? } else { 0 };
+        let released = if matches!(request, CacheRequest::Clear) {
+            db.prune_cache(0)?
+        } else {
+            0
+        };
         let records = db.cache_status_records()?;
         let pending = records
             .iter()
@@ -326,7 +357,7 @@ impl App {
             })
             .count()
             + deletes.len()
-            + db.pending_metadata_operations()?.len();
+            + db.pending_metadata_count()?;
         let bytes: u64 = records
             .iter()
             .filter_map(|r| r.cache_path.as_ref())
@@ -344,7 +375,7 @@ impl App {
         result["legacy_pending"] = json!(pending);
         #[cfg(any(windows, all(target_os = "linux", feature = "mount")))]
         {
-            let native = native_mount::cache_status(self, p)?;
+            let native = native_mount::profile_cache_status(self, p, request)?;
             result["pending"] = json!(pending as u64 + native["pending"].as_u64().unwrap_or(0));
             for key in [
                 "write_error",
@@ -859,6 +890,13 @@ impl App {
                 providers::retain_secrets(&mut p, previous, a["clear_password"] == true);
                 providers::prepare(&mut p, &self.state)?;
                 providers::validate(&p)?;
+                if let Some(old) = previous {
+                    if providers::same_profile_identity(&p, old)? {
+                        providers::retain_backup_strategy(&mut p, old)?;
+                    } else {
+                        self.ensure_profile_cache_resolved(old)?;
+                    }
+                }
                 self.native_runtime
                     .retain_profile_binding(&self.state, previous, &mut p)?;
                 let mut next = self.config.clone();
@@ -875,10 +913,7 @@ impl App {
                 let id = string(a, "id")?;
                 ensure!(!self.online(id), "请先断开连接");
                 let p = self.profile(id)?;
-                ensure!(
-                    self.cache(&p, false)?["pending"] == 0,
-                    "此连接有待恢复的缓存，不能删除配置"
-                );
+                self.ensure_profile_cache_resolved(&p)?;
                 let mut next = self.config.clone();
                 next.profiles.retain(|p| p.id != id);
                 if next.selected.as_deref() == Some(id) {
@@ -994,7 +1029,7 @@ impl App {
             "sign_out" => {
                 let id = string(a, "id")?.to_owned();
                 let p = self.profile(&id)?;
-                ensure!(self.cache(&p, false)?["pending"] == 0, "请先处理待上传缓存");
+                self.ensure_profile_cache_resolved(&p)?;
                 self.disconnect_profile(&id)?;
                 providers::sign_out(&p)?;
                 self.config.profiles.retain(|p| p.id != id);
@@ -1539,6 +1574,19 @@ mod tests {
         );
         assert_eq!(db.pending_deletes().unwrap()[0].next_retry_unix, 0);
         assert_eq!(app.cache(&active, true).unwrap()["deletes_pending"], 1);
+        db.remove_pending_delete("private-cloud-id").unwrap();
+        let partial = directory.join("incomplete");
+        fs::write(&partial, b"partial").unwrap();
+        db.create_local_file("local-upload-partial", "/save", &partial)
+            .unwrap();
+        db.mark_incomplete_write("local-upload-partial", &partial, Some(7))
+            .unwrap();
+        let report = app.cache(&active, false).unwrap();
+        assert_eq!(report["pending"], 1);
+        assert_eq!(report["waiting"][0]["state"], "需要处理");
+        assert!(app.ensure_profile_cache_resolved(&active).is_err());
+        assert_eq!(app.cache(&active, true).unwrap()["pending"], 1);
+        assert_eq!(fs::read(partial).unwrap(), b"partial");
     }
     #[test]
     fn connected_account_can_manage_other_profiles_without_changing_active_revision() {

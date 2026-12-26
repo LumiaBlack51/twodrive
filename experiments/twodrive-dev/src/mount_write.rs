@@ -67,7 +67,7 @@ impl From<&MetadataEntry> for Version {
 pub fn recovery_status(directory: &Path) -> anyhow::Result<serde_json::Value> {
     let mut count = 0u64;
     let mut bytes = 0u64;
-    if directory.exists() {
+    if directory.try_exists()? {
         for entry in std::fs::read_dir(directory)? {
             let entry = entry?;
             if entry.path().extension().is_some_and(|e| e == "content") {

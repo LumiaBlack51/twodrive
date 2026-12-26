@@ -1,4 +1,4 @@
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
@@ -24,6 +24,7 @@ pub struct Database {
     db_path: PathBuf,
     name_exclusions: NameExclusions,
     metadata_write_lock: Arc<Mutex<()>>,
+    read_only_status: bool,
 }
 
 impl Database {
@@ -32,6 +33,16 @@ impl Database {
             db_path: db_path.into(),
             name_exclusions: NameExclusions::default(),
             metadata_write_lock: Arc::new(Mutex::new(())),
+            read_only_status: false,
+        }
+    }
+
+    /// Opens an existing mount database for latency-sensitive display queries.
+    /// The caller must leave schema initialization to the mount or maintenance path.
+    pub fn for_cache_status(db_path: impl Into<PathBuf>) -> Self {
+        Self {
+            read_only_status: true,
+            ..Self::new(db_path)
         }
     }
 
@@ -55,6 +66,12 @@ impl Database {
     }
 
     fn connect(&self) -> anyhow::Result<Connection> {
+        if self.read_only_status {
+            let conn =
+                Connection::open_with_flags(&self.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            conn.busy_timeout(Duration::from_millis(75))?;
+            return Ok(conn);
+        }
         let conn = Connection::open(&self.db_path)?;
         conn.busy_timeout(Duration::from_secs(10))?;
         Ok(conn)
