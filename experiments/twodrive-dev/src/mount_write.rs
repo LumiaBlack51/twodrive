@@ -10,17 +10,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
     fs::File,
     io::Write,
     path::Path,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex, MutexGuard},
 };
 #[path = "editor_locks.rs"]
 mod editor_locks;
+mod observations;
+use observations::Observations;
+pub use observations::reset_clean_observations;
 
 pub fn account_cache_directory() -> &'static str {
     if cfg!(target_os = "linux") {
@@ -41,10 +40,9 @@ pub fn account_cache(mount_state: &Path, binding: &str) -> std::path::PathBuf {
 pub(crate) struct Writer {
     backend: Backend,
     state: State,
-    observed: Mutex<HashMap<String, Version>>,
-    // Accessed only under the observed lock. Failed publications must not
-    // turn a second observation into a successful in-memory cache hit.
-    observation_save_pending: AtomicBool,
+    observed: Mutex<Observations>,
+    #[cfg(test)]
+    pub(crate) before_save: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     mutation: Mutex<()>,
     editor_locks: Option<Arc<editor_locks::EditorLocks>>,
     local_excluded: crate::local_upload_exclusions::LocalExcluded,
@@ -205,16 +203,13 @@ impl Writer {
             "此网盘尚不支持带版本保护的可编辑挂载"
         );
         let state = State::new(directory.to_owned())?;
-        let observed = if state.dir.join("observed.json").exists() {
-            state.read("observed.json")?
-        } else {
-            HashMap::new()
-        };
+        let observed = Observations::open(&state)?;
         Ok(Arc::new(Self {
             backend,
             state,
             observed: Mutex::new(observed),
-            observation_save_pending: AtomicBool::new(false),
+            #[cfg(test)]
+            before_save: Mutex::default(),
             mutation: Mutex::default(),
             local_excluded: crate::local_upload_exclusions::LocalExcluded::new(
                 &directory.join("local-excluded"),
@@ -260,33 +255,38 @@ impl Writer {
             .as_ref()
             .map_or_else(|| Ok(Default::default()), |locks| locks.hidden())
     }
-    pub(crate) fn observe(&self, entry: &MetadataEntry) -> anyhow::Result<()> {
-        self.observe_many(std::slice::from_ref(entry))
-    }
-    pub(crate) fn observe_many(&self, entries: &[MetadataEntry]) -> anyhow::Result<()> {
-        let mut seen = self
-            .observed
+    fn observations(&self) -> anyhow::Result<MutexGuard<'_, Observations>> {
+        self.observed
             .lock()
-            .map_err(|_| anyhow::anyhow!("版本记录不可用"))?;
-        for entry in entries {
-            if entry.path != "/" && !seen.contains_key(&entry.path) {
-                ensure!(seen.len() < 100000, "挂载版本记录超过预算");
-                seen.insert(entry.path.clone(), Version::from(entry));
-                self.observation_save_pending.store(true, Ordering::Relaxed);
-            }
+            .map_err(|_| anyhow::anyhow!("版本记录不可用"))
+    }
+    #[cfg(test)]
+    pub(crate) fn version_changes(&self) -> u64 {
+        self.observations().unwrap().changes()
+    }
+    pub(crate) fn observe(&self, entry: &MetadataEntry) -> anyhow::Result<()> {
+        self.observe_many([entry], || true)
+    }
+    pub(crate) fn observe_many<'a>(
+        &self,
+        entries: impl IntoIterator<Item = &'a MetadataEntry>,
+        current: impl FnOnce() -> bool,
+    ) -> anyhow::Result<()> {
+        let mut seen = self.observations()?;
+        // A previously queued listing might now predate a completed mutation.
+        ensure!(current(), "目录已改变");
+        #[cfg(test)]
+        if let Some(before_save) = self.before_save.lock().unwrap().take() {
+            before_save();
         }
-        if self.observation_save_pending.load(Ordering::Relaxed) {
-            self.state.save("observed.json", &*seen)?;
-            self.observation_save_pending
-                .store(false, Ordering::Relaxed);
-        }
-        Ok(())
+        seen.observe(entries)
     }
     fn refresh_parents(&self, path: &str) -> anyhow::Result<()> {
         self.refresh_parents_many(&[path])
     }
     fn refresh_parents_many(&self, paths: &[&str]) -> anyhow::Result<()> {
         let mut parents = std::collections::HashSet::new();
+        let mut changes = Vec::new();
         for path in paths {
             let mut current = *path;
             for _ in 0..128 {
@@ -300,27 +300,18 @@ impl Writer {
                     && let Some(m) = self.backend.get_metadata_by_path(parent)?
                 {
                     ensure!(m.is_dir, "父目录类型改变");
-                    self.observed
-                        .lock()
-                        .map_err(|_| anyhow::anyhow!("版本记录不可用"))?
-                        .insert(parent.into(), Version::from(&m));
+                    changes.push((parent.into(), Some(Version::from(&m))));
                 }
                 current = parent;
             }
         }
-        self.state
-            .save("observed.json", &*self.observed.lock().unwrap())?;
-        Ok(())
+        self.observations()?.change(changes)
     }
     fn expected(&self, path: &str) -> anyhow::Result<Option<MetadataEntry>> {
         valid_path(path)?;
         ensure!(path != "/", "不能修改挂载根目录");
         let current = self.backend.get_metadata_by_path(path)?;
-        let observed = self
-            .observed
-            .lock()
-            .map_err(|_| anyhow::anyhow!("版本记录不可用"))?;
-        if let Some(old) = observed.get(path) {
+        if let Some(old) = self.observations()?.get(path)? {
             ensure!(
                 current.as_ref().is_some_and(|v| v.remote_id == old.id
                     && v.etag == old.etag
@@ -411,12 +402,8 @@ impl Writer {
                 .backend
                 .manual_upload_path(path, content, None, progress)?,
         };
-        self.observed
-            .lock()
-            .map_err(|_| anyhow::anyhow!("版本记录不可用"))?
-            .insert(path.into(), Version::from(&meta));
-        self.state
-            .save("observed.json", &*self.observed.lock().unwrap())?;
+        self.observations()?
+            .change([(path.into(), Some(Version::from(&meta)))])?;
         self.refresh_parents(path)?;
         Ok(meta)
     }
@@ -428,12 +415,8 @@ impl Writer {
         ensure!(self.expected(path)?.is_none(), "目标已存在");
         let m = self.backend.create_folder(path)?;
         self.refresh_parents(path)?;
-        self.observed
-            .lock()
-            .map_err(|_| anyhow::anyhow!("版本记录不可用"))?
-            .insert(path.into(), Version::from(&m));
-        self.state
-            .save("observed.json", &*self.observed.lock().unwrap())?;
+        self.observations()?
+            .change([(path.into(), Some(Version::from(&m)))])?;
         Ok(())
     }
     pub(crate) fn delete(&self, path: &str) -> anyhow::Result<bool> {
@@ -463,12 +446,7 @@ impl Writer {
         }
         self.backend.delete(&m.remote_id)?;
         self.refresh_parents(path)?;
-        self.observed
-            .lock()
-            .map_err(|_| anyhow::anyhow!("版本记录不可用"))?
-            .remove(path);
-        self.state
-            .save("observed.json", &*self.observed.lock().unwrap())?;
+        self.observations()?.change([(path.into(), None)])?;
         Ok(false)
     }
     fn delete_editor_version(&self, path: &str, id: &str, etag: &str) -> anyhow::Result<()> {
@@ -484,12 +462,7 @@ impl Writer {
             self.backend.delete(id)?;
             self.refresh_parents(path)?;
         }
-        self.observed
-            .lock()
-            .map_err(|_| anyhow::anyhow!("版本记录不可用"))?
-            .remove(path);
-        self.state
-            .save("observed.json", &*self.observed.lock().unwrap())?;
+        self.observations()?.change([(path.into(), None)])?;
         Ok(())
     }
     pub(crate) fn rename(&self, path: &str, to: &str) -> anyhow::Result<()> {
@@ -524,11 +497,8 @@ impl Writer {
         valid_path(path)?;
         valid_path(to)?;
         let observed = self
-            .observed
-            .lock()
-            .map_err(|_| anyhow::anyhow!("版本记录不可用"))?
-            .get(path)
-            .cloned()
+            .observations()?
+            .get(path)?
             .context("尚未读取源文件版本，拒绝重命名")?;
         // The adapter checks this exact observed version with fresh metadata.
         // Do not check the same source/target twice across service layers.
@@ -540,13 +510,6 @@ impl Writer {
             observed.directory,
         )?;
         self.refresh_parents_many(&[path, to])?;
-        let mut seen = self
-            .observed
-            .lock()
-            .map_err(|_| anyhow::anyhow!("版本记录不可用"))?;
-        seen.retain(|p, _| p != path && !p.starts_with(&format!("{path}/")));
-        seen.insert(to.into(), Version::from(&next));
-        self.state.save("observed.json", &*seen)?;
-        Ok(())
+        self.observations()?.rename(path, to, Version::from(&next))
     }
 }

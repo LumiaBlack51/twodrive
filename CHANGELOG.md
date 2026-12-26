@@ -4,6 +4,10 @@
 
 User-facing highlights moved from the former README. Releases hold published assets and verification notes; [debian/changelog](debian/changelog) retains package history. These entries describe changes at release time, not fresh test results or a guarantee of current behavior.
 
+## Development 0.3.6 — Check upload destinations after a restart
+
+TwoDrive pauses saved uploads whose source or destination has changed. A new scan can upload to the new destination. Files with an explicit write error stay local until rewritten. The mount releases obsolete file identities after the last reference goes away. GNOME Files now loads badges in batches for large folders and reports sync failures. The editable desktop mount now saves new version entries individually, without rewriting all previous entries.
+
 ## Development 0.3.5 — Stop stalled downloads and sync requests
 
 A download stops on an empty response or a range at the wrong offset. A sync that encounters a repeated page keeps its previous cursor. Recovery now looks up queued deletions and folder children directly. A pin policy check skips updates to unchanged files.

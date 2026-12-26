@@ -385,7 +385,7 @@ impl CacheJournal {
             )?,
             "remote update has unresolved native namespace"
         );
-        ensure!(!tx.query_row("SELECT EXISTS(SELECT 1 FROM files f LEFT JOIN local_cache_journal j ON j.local_id=f.remote_id WHERE substr(f.path,1,length(?1)+1)=?1||'/' AND (f.state IN ('dirty','writing','uploading','conflict') OR j.upload_generation IS NOT NULL OR j.uncertain_upload=1 OR j.writers>0))",[&expected.path],|r|r.get::<_,bool>(0))?,"remote directory change preserves local child work");
+        ensure!(!tx.query_row("SELECT EXISTS(SELECT 1 FROM files f LEFT JOIN local_cache_journal j ON j.local_id=f.remote_id WHERE substr(f.path,1,length(?1)+1)=?1||'/' AND (f.state IN ('dirty','writing','incomplete','uploading','conflict') OR j.upload_generation IS NOT NULL OR j.uncertain_upload=1 OR j.writers>0))",[&expected.path],|r|r.get::<_,bool>(0))?,"remote directory change preserves local child work");
         ensure!(!tx.query_row("SELECT EXISTS(SELECT 1 FROM pending_metadata_operations WHERE local_id=?1) OR EXISTS(SELECT 1 FROM local_native_moves WHERE local_id=?1 AND state<>'applied') OR EXISTS(SELECT 1 FROM local_native_deletes WHERE local_id=?1 AND state NOT IN ('applied','cancelled'))",[&expected.local_id],|r|r.get::<_,bool>(0))?,"remote update has local namespace work");
         let mut update = NativeRemoteUpdate {
             sequence: 0,

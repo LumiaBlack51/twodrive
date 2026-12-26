@@ -3840,7 +3840,7 @@ dependencies = [
 
 [[package]]
 name = "twodrive-dev"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3867,6 +3867,7 @@ dependencies = [
  "reqwest 0.12.28",
  "ring",
  "roxmltree",
+ "rusqlite",
  "rustix",
  "serde",
  "serde_json",

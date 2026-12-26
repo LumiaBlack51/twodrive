@@ -95,6 +95,7 @@ impl<B: CloudBackend> TwoDriveFs<B> {
         let ino = self.inodes.insert_or_update(record.clone());
         let fh = self.next_fh;
         self.next_fh += 1;
+        self.inodes.open_handle(ino);
         self.write_handles.insert(
             fh,
             WriteHandle {
@@ -123,10 +124,10 @@ impl<B: CloudBackend> TwoDriveFs<B> {
         if record.metadata.is_dir {
             anyhow::bail!("cannot overwrite a directory as a file");
         }
-        let ino = self
-            .inodes
-            .ino_for_path(&record.metadata.path)
-            .ok_or_else(|| anyhow::anyhow!("existing inode disappeared"))?;
+        anyhow::ensure!(
+            self.inodes.ino_for_path(&record.metadata.path).is_some(),
+            "existing inode disappeared"
+        );
 
         fs::create_dir_all(&self.cache_dir)?;
         let cache_path = if truncate {
@@ -150,17 +151,33 @@ impl<B: CloudBackend> TwoDriveFs<B> {
             if !self.db.begin_truncated_write(&record, &cache_path)? {
                 anyhow::bail!("truncate target changed since open; reopen before writing");
             }
-            cache_guard.set_len(0)?;
+            let result = cache_guard.set_len(0);
+            if let Err(err) = result {
+                self.db.mark_incomplete_write(
+                    &record.metadata.remote_id,
+                    &cache_path,
+                    cache_guard.metadata().ok().map(|m| m.len()),
+                )?;
+                return Err(err.into());
+            }
+            self.db.reset_incomplete_write(
+                &record.metadata.remote_id,
+                &record.metadata.path,
+                &cache_path,
+            )?;
         }
         let updated = self
             .db
             .get_by_remote_id(&record.metadata.remote_id)?
             .ok_or_else(|| anyhow::anyhow!("overwrite record disappeared"))?;
-        self.inodes.replace_ino_record(ino, updated.clone());
+        // A CREATE for an existing file may race ahead of the directory
+        // refresh that would have detached the former owner of this path.
+        let ino = self.inodes.insert_or_update(updated.clone());
         let base_etag = record_upload_etag(&record);
 
         let fh = self.next_fh;
         self.next_fh += 1;
+        self.inodes.open_handle(ino);
         self.write_handles.insert(
             fh,
             WriteHandle {
@@ -205,6 +222,53 @@ impl<B: CloudBackend> TwoDriveFs<B> {
         }
         handle.changed = true;
         Ok(())
+    }
+
+    pub(super) fn change_handle_bytes(
+        &mut self,
+        fh: u64,
+        offset: u64,
+        data: Option<&[u8]>,
+    ) -> anyhow::Result<()> {
+        if data.is_some_and(<[u8]>::is_empty) {
+            return Ok(());
+        }
+        self.begin_handle_write(fh)?;
+        let handle = &self.write_handles[&fh];
+        let result = match data {
+            Some(bytes) => write_slice(&handle.cache_path, offset, bytes),
+            None => handle._cache_guard.set_len(offset).map_err(Into::into),
+        };
+        self.finish_write_io(fh, result, data.is_none() && offset == 0)
+    }
+
+    fn finish_write_io(
+        &self,
+        fh: u64,
+        result: anyhow::Result<()>,
+        reset: bool,
+    ) -> anyhow::Result<()> {
+        if (result.is_err() || reset)
+            && let Some(handle) = self.write_handles.get(&fh)
+            && handle.changed
+            && !handle.unlinked
+        {
+            if result.is_err() {
+                let size = handle._cache_guard.metadata().ok().map(|m| m.len());
+                self.db.mark_incomplete_write(
+                    &handle.record_remote_id,
+                    &handle.cache_path,
+                    size,
+                )?;
+            } else {
+                self.db.reset_incomplete_write(
+                    &handle.record_remote_id,
+                    &handle.path,
+                    &handle.cache_path,
+                )?;
+            }
+        }
+        result
     }
 
     #[cfg(test)]
@@ -346,7 +410,11 @@ impl<B: CloudBackend> TwoDriveFs<B> {
                     && !other.unlinked
             })
         {
-            current._cache_guard.sync_all()?;
+            self.finish_write_io(
+                fh,
+                current._cache_guard.sync_all().map_err(Into::into),
+                false,
+            )?;
             self.write_handles.get_mut(&fh).unwrap().uploaded = true;
             return Ok(());
         }
@@ -364,11 +432,10 @@ impl<B: CloudBackend> TwoDriveFs<B> {
             handle.activity.take();
             return Ok(());
         }
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&handle.cache_path)?
-            .sync_all()?;
+        self.sync_handle(fh, false)?;
+        let handle = self.write_handles.get_mut(&fh).unwrap();
+        self.db
+            .recover_write_failure(&handle.record_remote_id, &handle.cache_path)?;
         let size = fs::metadata(&handle.cache_path)?.len();
         self.db
             .mark_dirty_with_size(&handle.record_remote_id, size)?;
@@ -378,7 +445,7 @@ impl<B: CloudBackend> TwoDriveFs<B> {
             .db
             .get_by_remote_id(&handle.record_remote_id)?
             .ok_or_else(|| anyhow::anyhow!("closed upload record disappeared"))?;
-        let excluded = self.db.excludes_upload(&record);
+        let excluded = record.state == FileState::Incomplete || self.db.excludes_upload(&record);
         self.inodes.replace_ino_record(handle.ino, record);
         if !excluded {
             self.upload_pool.enqueue(handle.record_remote_id.clone())?;
@@ -389,14 +456,16 @@ impl<B: CloudBackend> TwoDriveFs<B> {
     }
 
     pub(super) fn sync_handle(&self, fh: u64, datasync: bool) -> anyhow::Result<()> {
+        let result = self.sync_handle_bytes(fh, datasync);
+        self.finish_write_io(fh, result, false)
+    }
+
+    fn sync_handle_bytes(&self, fh: u64, datasync: bool) -> anyhow::Result<()> {
         let handle = self
             .write_handles
             .get(&fh)
             .ok_or_else(|| anyhow::anyhow!("write handle does not exist"))?;
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&handle.cache_path)?;
+        let file = &handle._cache_guard;
         if datasync {
             file.sync_data()?;
         } else {
@@ -440,6 +509,16 @@ impl<B: CloudBackend> TwoDriveFs<B> {
         let mut record = self
             .record_for_ino(ino)
             .ok_or_else(|| anyhow::anyhow!("truncate record does not exist"))?;
+        if let Some(cache) = &record.cache_path
+            && self
+                .db
+                .recover_write_failure(&record.metadata.remote_id, cache)?
+        {
+            record = self
+                .db
+                .get_by_remote_id(&record.metadata.remote_id)?
+                .ok_or_else(|| anyhow::anyhow!("truncate target disappeared"))?;
+        }
         anyhow::ensure!(!record.metadata.is_dir, "cannot truncate a directory");
         fs::create_dir_all(&self.cache_dir)?;
         let fresh = size == 0 && record.cache_path.is_none();
@@ -503,34 +582,49 @@ impl<B: CloudBackend> TwoDriveFs<B> {
         }
         #[cfg(test)]
         checkpoint(ResizeStep::Claimed)?;
-        let resize = file.set_len(size);
-        if resize.is_err() && check_identity()? == previous_len {
-            self.db.cancel_path_resize(&record, &cache_path)?;
-            if fresh {
-                drop(file);
-                let _ = self.db.remove_unreferenced_cache(&cache_path);
-            }
-            if matches!(record.state, FileState::Dirty | FileState::Uploading)
-                && !self.db.excludes_upload(&record)
-            {
-                self.upload_pool.enqueue(record.metadata.remote_id)?;
-            }
-            return resize.map_err(Into::into);
+        let resize = file.set_len(size).map_err(anyhow::Error::from);
+        #[cfg(test)]
+        if resize.is_ok() {
+            // A simulated interruption bypasses normal I/O error handling.
+            checkpoint(ResizeStep::Resized)?;
         }
+        let result = resize.and_then(|()| {
+            #[cfg(test)]
+            checkpoint(ResizeStep::Sync)?;
+            Ok(file.sync_all()?)
+        });
         #[cfg(test)]
-        checkpoint(ResizeStep::Resized)?;
-        #[cfg(test)]
-        let sync = checkpoint(ResizeStep::Sync).and_then(|_| file.sync_all().map_err(Into::into));
-        #[cfg(not(test))]
-        let sync = file.sync_all();
-        #[cfg(test)]
-        if sync.is_ok() {
+        if result.is_ok() {
             checkpoint(ResizeStep::Synced)?;
         }
-        // Even if sync failed, the bytes may already have changed. There is
-        // no handle to close later: hand the checked local version to the live
-        // recovery queue and still report the original I/O failure to FUSE.
         let actual_size = check_identity()?;
+        if let Err(err) = result.and_then(|()| {
+            anyhow::ensure!(actual_size == size, "unexpected length after truncate");
+            Ok(())
+        }) {
+            if actual_size == previous_len {
+                // No bytes changed. Restore the earlier revision, including
+                // an online-only item whose new zero cache failed to sync.
+                self.db.cancel_path_resize(&record, &cache_path)?;
+                if fresh {
+                    drop(file);
+                    let _ = self.db.remove_unreferenced_cache(&cache_path);
+                }
+                if matches!(record.state, FileState::Dirty | FileState::Uploading)
+                    && !self.db.excludes_upload(&record)
+                {
+                    self.upload_pool.enqueue(record.metadata.remote_id)?;
+                }
+            } else {
+                self.db.mark_incomplete_write(
+                    &record.metadata.remote_id,
+                    &cache_path,
+                    Some(actual_size),
+                )?;
+                self.inodes.replace_size(ino, actual_size);
+            }
+            return Err(err);
+        }
         let writer_open = self.write_handles.values().any(|handle| {
             handle.record_remote_id == record.metadata.remote_id
                 && handle.cache_path == cache_path
@@ -546,9 +640,6 @@ impl<B: CloudBackend> TwoDriveFs<B> {
         if !writer_open && !self.db.excludes_upload(&record) {
             self.upload_pool.enqueue(record.metadata.remote_id)?;
         }
-        resize?;
-        sync?;
-        anyhow::ensure!(actual_size == size, "unexpected length after truncate");
         Ok(())
     }
 }

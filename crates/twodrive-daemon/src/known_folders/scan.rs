@@ -54,16 +54,27 @@ pub(super) fn sync_known_folder_paths<B: CloudBackend>(
 ) -> anyhow::Result<()> {
     let mut jobs = Vec::new();
     let mut removed = false;
+    // A source may have gone offline during debounce. A stale notification
+    // must not discard jobs just because its entire root has disappeared.
+    let ready = configured_known_folders(config, paths)?;
     for path in pending {
-        let Some(root) = roots.iter().find(|root| path.starts_with(&root.local)) else {
-            continue;
-        };
-        if !path.exists() {
-            state.remove_path(path);
-            removed = true;
-            continue;
+        for root in roots.iter().filter(|root| path.starts_with(&root.local)) {
+            if !ready
+                .iter()
+                .any(|r| r.local == root.local && r.remote == root.remote)
+            {
+                continue;
+            }
+            match source_entry(root, path) {
+                Ok(Some(_)) => collect_local_path(config, root, path, state, &mut jobs)?,
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    state.remove_path(root, path);
+                    removed = true;
+                }
+                Ok(None) => {}
+                Err(err) => eprintln!("twodrive: cannot inspect known folder event: {err}"),
+            }
         }
-        collect_local_path(config, root, path, state, &mut jobs)?;
     }
     process_known_folder_uploads(paths, backend, db, config, jobs, state)?;
     if removed {
@@ -100,19 +111,25 @@ pub(super) fn sync_known_folder_root<B: CloudBackend>(
 
 pub(super) fn baseline_known_folder_path(
     config: &Config,
-    path: &Path,
+    root: &KnownFolderRoot,
     state: &mut KnownFolderState,
 ) -> anyhow::Result<()> {
-    baseline_path(config, path, path, state)
+    let queued = state
+        .pending
+        .keys()
+        .map(|(local, _)| local.clone())
+        .collect();
+    baseline_path(config, root, &root.local, state, &queued)
 }
 
 fn baseline_path(
     config: &Config,
-    root: &Path,
+    root: &KnownFolderRoot,
     path: &Path,
     state: &mut KnownFolderState,
+    queued: &HashSet<String>,
 ) -> anyhow::Result<()> {
-    if should_skip(path.strip_prefix(root).unwrap_or(path), config) {
+    if should_skip(path.strip_prefix(&root.local)?, config) {
         return Ok(());
     }
     let metadata = match fs::symlink_metadata(path) {
@@ -125,12 +142,15 @@ fn baseline_path(
     }
     if metadata.is_dir() {
         for entry in fs::read_dir(path)? {
-            baseline_path(config, root, &entry?.path(), state)?;
+            baseline_path(config, root, &entry?.path(), state, queued)?;
         }
-    } else if metadata.is_file() {
+    } else if metadata.is_file() && !queued.contains(path.to_string_lossy().as_ref()) {
         state
             .files
-            .entry(path.to_string_lossy().into_owned())
+            .entry((
+                path.to_string_lossy().into_owned(),
+                remote_path_for(root, path)?,
+            ))
             .or_insert_with(|| FileSnapshot::from_metadata(&metadata));
     }
     Ok(())
@@ -143,7 +163,7 @@ pub(super) fn collect_local_path(
     state: &KnownFolderState,
     jobs: &mut Vec<KnownFolderUploadJob>,
 ) -> anyhow::Result<()> {
-    if should_skip(path.strip_prefix(&root.local).unwrap_or(path), config) {
+    if should_skip(path.strip_prefix(&root.local)?, config) {
         return Ok(());
     }
     let metadata = match fs::symlink_metadata(path) {
@@ -166,12 +186,12 @@ pub(super) fn collect_local_path(
     }
 
     let snapshot = FileSnapshot::from_metadata(&metadata);
-    let local_key = path.to_string_lossy().into_owned();
-    if state.files.get(&local_key) == Some(&snapshot) {
+    let remote_path = remote_path_for(root, path)?;
+    let key = (path.to_string_lossy().into_owned(), remote_path.clone());
+    if state.files.get(&key) == Some(&snapshot) {
         return Ok(());
     }
 
-    let remote_path = remote_path_for(root, path)?;
     jobs.push(KnownFolderUploadJob {
         local_path: path.to_path_buf(),
         remote_path,
@@ -182,6 +202,13 @@ pub(super) fn collect_local_path(
 
 pub(super) fn remote_path_for(root: &KnownFolderRoot, path: &Path) -> anyhow::Result<String> {
     let relative = path.strip_prefix(&root.local)?;
+    anyhow::ensure!(
+        !relative.as_os_str().is_empty()
+            && relative
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_))),
+        "invalid relative known-folder path"
+    );
     let mut remote = root.remote.clone();
     for part in relative.components() {
         let value = part.as_os_str().to_string_lossy();
@@ -210,20 +237,52 @@ pub(super) fn should_skip(path: &Path, config: &Config) -> bool {
     })
 }
 
-pub(super) fn should_skip_source(path: &Path, config: &Config) -> bool {
-    let root = config
-        .known_folders
-        .folders
+pub(super) fn matching_root<'a>(
+    roots: &'a [KnownFolderRoot],
+    local: &Path,
+    remote: &str,
+) -> Option<&'a KnownFolderRoot> {
+    roots
         .iter()
-        .filter_map(|folder| twodrive_core::expand_known_folder_home(&folder.local).ok())
-        .filter(|root| path.starts_with(root))
-        .max_by_key(|root| root.components().count());
-    should_skip(
-        root.as_ref()
-            .and_then(|root| path.strip_prefix(root).ok())
-            .unwrap_or(path),
-        config,
-    )
+        .filter(|root| {
+            local.starts_with(&root.local)
+                && remote_path_for(root, local).is_ok_and(|path| path == remote)
+        })
+        .max_by_key(|root| root.local.components().count())
+}
+
+// Check each ancestor before descending, just like a recursive scan. A queued
+// path may have been replaced by a link while the daemon was stopped.
+pub(super) fn source_metadata(
+    root: &KnownFolderRoot,
+    path: &Path,
+) -> std::io::Result<Option<fs::Metadata>> {
+    Ok(source_entry(root, path)?.filter(fs::Metadata::is_file))
+}
+
+fn source_entry(root: &KnownFolderRoot, path: &Path) -> std::io::Result<Option<fs::Metadata>> {
+    let mut current = root.local.clone();
+    let Ok(mut metadata) = fs::symlink_metadata(&current) else {
+        return Ok(None);
+    };
+    if !metadata.is_dir() {
+        return Ok(None);
+    }
+    for part in path
+        .strip_prefix(&root.local)
+        .map_err(std::io::Error::other)?
+        .components()
+    {
+        if !matches!(part, std::path::Component::Normal(_)) {
+            return Ok(None);
+        }
+        current.push(part);
+        metadata = fs::symlink_metadata(&current)?;
+        if metadata.is_symlink() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(metadata))
 }
 
 fn skip_name(name: &str, config: &Config) -> bool {
