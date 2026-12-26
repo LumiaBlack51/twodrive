@@ -16,6 +16,14 @@ impl Database {
         size: Option<u64>,
     ) -> anyhow::Result<()> {
         if let Err(err) = self.store_incomplete_write(id, cache, size) {
+            // A rejected publication may be a lost cache binding. Do not
+            // leave a path-only marker for a different owner. If SQLite
+            // cannot even confirm ownership, retain the fail-closed fallback.
+            if let Ok(row) = self.get_by_remote_id(id)
+                && row.as_ref().and_then(|r| r.cache_path.as_deref()) != Some(cache)
+            {
+                return Err(err);
+            }
             // SQLite can also be out of space. An empty file on the cache
             // volume normally needs no data blocks. Fail closed on the marker
             // until SQLite records the error at close or startup.

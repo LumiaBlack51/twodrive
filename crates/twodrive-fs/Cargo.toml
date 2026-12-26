@@ -1,6 +1,6 @@
 [package]
 name = "twodrive-fs"
-version = "0.2.35"
+version = "0.2.36"
 edition.workspace = true
 
 [dependencies]
@@ -15,3 +15,7 @@ twodrive-core.workspace = true
 fuser.workspace = true
 rusqlite.workspace = true
 memchr = "2"
+
+[dev-dependencies]
+# Cross-platform recovery tests inject queue timestamps into disposable databases.
+rusqlite.workspace = true

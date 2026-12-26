@@ -4,6 +4,10 @@
 
 User-facing highlights moved from the former README. Releases hold published assets and verification notes; [debian/changelog](debian/changelog) retains package history. These entries describe changes at release time, not fresh test results or a guarantee of current behavior.
 
+## 0.2.36 — Protect local content after a failed save
+
+TwoDrive blocks uploads of truncated data if the final database update fails. Known folders now detect replacements that preserve timestamps and keep processing accessible files when a subfolder cannot be read. GNOME Files loads badges in batches through folder shortcuts. Synced caches enter the cleanup queue when the remote file is replaced or deleted.
+
 ## 0.2.35 — Check upload destinations after a restart
 
 TwoDrive pauses saved uploads whose source or destination has changed. A new scan can upload to the new destination. Files with an explicit write error stay local until rewritten. The mount releases obsolete file identities after the last reference goes away. GNOME Files now loads badges in batches for large folders and reports sync failures.
