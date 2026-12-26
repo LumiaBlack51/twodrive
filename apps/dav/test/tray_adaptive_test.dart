@@ -5,6 +5,55 @@ import 'package:twodrive_dav/tray_panel.dart';
 import 'package:twodrive_dav/language.dart';
 
 void main() {
+  for (final connected in [true, false]) {
+    testWidgets('compact tray shows background failures when the selection is '
+        '${connected ? 'paused' : 'disconnected'}', (tester) async {
+      tester.view.physicalSize = const Size(320, 360);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final client = StorageClient()
+        ..selected = 'home'
+        ..profiles = [
+          {'id': 'home', 'kind': 'onedrive', 'name': 'Home'},
+          {'id': 'work', 'kind': 'onedrive', 'name': 'Work'},
+        ]
+        ..status = {
+          'profile': 'home',
+          'connected': connected,
+          'paused': connected,
+          'overall': {
+            'issues': [
+              {'profile': 'work', 'account': 'Work', 'message': '备份失败'},
+            ],
+          },
+        };
+      addTearDown(client.dispose);
+      Future<void> draw() => tester.pumpWidget(
+        MaterialApp(
+          home: TrayPanel(
+            client: client,
+            onManage: ([int page = 0]) async {},
+            onOpenFolder: () async {},
+            onQuit: () async {},
+          ),
+        ),
+      );
+      await draw();
+      expect(find.text('需要处理').hitTestable(), findsOneWidget);
+      expect(find.byTooltip(RegExp('Work · 备份失败')), findsOneWidget);
+      expect(client.selected, 'home');
+
+      client.status['overall'] = {'issues': []};
+      await draw();
+      expect(find.text('需要处理'), findsNothing);
+      expect(
+        find.text(connected ? '同步已暂停' : '未连接').hitTestable(),
+        findsOneWidget,
+      );
+    });
+  }
+
   testWidgets(
     'tray footer stays anchored through account error and quota updates',
     (tester) async {
