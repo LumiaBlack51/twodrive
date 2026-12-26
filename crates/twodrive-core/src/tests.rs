@@ -369,6 +369,81 @@ fn atomic_save_into_a_renamed_file_keeps_the_pending_cloud_move() {
 
 #[test]
 fn retired_remote_versions_wait_for_references_and_file_locks_across_restart() {
+    check_retired_version(|db| {
+        db.upsert_metadata(&MetadataEntry::new_file("cloud", "/file", 5, 2, "new-etag"))
+            .unwrap();
+    });
+}
+
+#[test]
+fn retired_cache_follows_replacement_even_with_unchanged_size_and_etag() {
+    check_retired_version(|db| {
+        add_file(db, "new-id", "/file");
+        assert!(db.get_by_remote_id("cloud").unwrap().is_none());
+    });
+}
+
+#[test]
+fn retired_cache_follows_delta_deletion_before_recreation() {
+    check_retired_version(|db| {
+        let record = db.get_by_path("/file").unwrap().unwrap();
+        db.apply_delta_deletion(&record).unwrap();
+        assert!(db.get_by_path("/file").unwrap().is_none());
+        add_file(db, "new-id", "/file");
+    });
+}
+
+#[test]
+fn retired_cache_skips_suspect_bytes_and_protects_same_path_uploads() {
+    let test = TestDatabase::new("suspect-cache");
+    let cache = test.root.join("suspect");
+    fs::write(&cache, b"unexpected size").unwrap();
+    add_file(&test.db, "first", "/file");
+    test.db.mark_cached("first", &cache).unwrap();
+    add_file(&test.db, "second", "/file");
+    assert_eq!(test.db.prune_retired_cache(&test.root).unwrap(), 0);
+    assert!(cache.exists());
+    fs::write(&cache, b"held").unwrap();
+    test.db.mark_cached("second", &cache).unwrap();
+    let conn = Connection::open(test.db.path()).unwrap();
+    conn.execute(
+        "UPDATE files SET upload_path=path, upload_cache_path=cache_path",
+        [],
+    )
+    .unwrap();
+    add_file(&test.db, "third", "/file");
+    assert!(test.db.get_by_remote_id("second").unwrap().is_some());
+    assert_eq!(test.db.prune_retired_cache(&test.root).unwrap(), 0);
+    assert_eq!(fs::read(&cache).unwrap(), b"held");
+}
+
+#[test]
+fn retired_cache_insert_failure_rolls_back_removal() {
+    let test = TestDatabase::new("retirement-rollback");
+    let cache = test.root.join("old");
+    fs::write(&cache, b"old!").unwrap();
+    add_file(&test.db, "cloud", "/file");
+    test.db.mark_cached("cloud", &cache).unwrap();
+    let conn = Connection::open(test.db.path()).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER deny_retirement BEFORE INSERT ON retired_cache
+        BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+    )
+    .unwrap();
+    let record = test.db.get_by_path("/file").unwrap().unwrap();
+    assert!(test.db.apply_delta_deletion(&record).is_err());
+    assert!(
+        test.db
+            .upsert_metadata(&MetadataEntry::new_file("new", "/file", 4, 2, "new"))
+            .is_err()
+    );
+    assert_eq!(
+        test.db.get_by_path("/file").unwrap().unwrap().cache_path,
+        Some(cache)
+    );
+}
+
+fn check_retired_version(detach: impl FnOnce(&Database)) {
     let test = TestDatabase::new("retired-cache");
     let cache_dir = test.root.join("cache");
     fs::create_dir(&cache_dir).unwrap();
@@ -380,9 +455,7 @@ fn retired_remote_versions_wait_for_references_and_file_locks_across_restart() {
     test.db.mark_cached("cloud", &old).unwrap();
     let guard = fs::File::open(&old).unwrap();
     guard.lock_shared().unwrap();
-    test.db
-        .upsert_metadata(&MetadataEntry::new_file("cloud", "/file", 5, 2, "new-etag"))
-        .unwrap();
+    detach(&test.db);
     assert!(
         test.db
             .get_by_path("/file")
@@ -397,7 +470,7 @@ fn retired_remote_versions_wait_for_references_and_file_locks_across_restart() {
     drop(guard);
     let conn = Connection::open(test.db.path()).unwrap();
     conn.execute(
-        "UPDATE files SET upload_cache_path=?1 WHERE remote_id='cloud'",
+        "UPDATE files SET upload_cache_path=?1 WHERE path='/file'",
         [&old.to_string_lossy()],
     )
     .unwrap();
@@ -1282,6 +1355,9 @@ fn replacement_rejects_a_target_that_has_moved_without_changing_records() {
 fn replacement_rolls_back_source_deletion_when_target_update_is_ignored() {
     let test = TestDatabase::new("replacement-update-ignored");
     add_file(&test.db, "source", "/source");
+    let cache = test.root.join("source");
+    fs::write(&cache, b"edit").unwrap();
+    test.db.mark_cached("source", &cache).unwrap();
     add_file(&test.db, "target", "/target");
     test.db
         .move_subtree_and_queue("source", "/moved-source")
@@ -1959,4 +2035,60 @@ fn excluded_replacement_keeps_both_identities_when_it_cannot_transfer_safely() {
         }
         assert!(db.pending_deletes().unwrap().is_empty());
     }
+}
+
+#[test]
+fn empty_delta_repairs_stale_pins_without_rewriting_unchanged_rows() {
+    let test = TestDatabase::new("empty-delta-pins");
+    let db = &test.db;
+    let conn = Connection::open(db.path()).unwrap();
+    conn.execute_batch(
+        "WITH RECURSIVE ids(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM ids WHERE i<5000)
+         INSERT INTO files(remote_id,cloud_remote_id,path,parent_path,name,is_dir,size,modified_unix,etag,state)
+         SELECT 'id'||i,'cloud'||i,'/file'||i,'/','file'||i,0,4,1,'v1','online_only' FROM ids;
+         CREATE TABLE pin_writes(id TEXT);
+         CREATE TRIGGER log_pin_write AFTER UPDATE OF pin_origin_remote_id ON files
+         BEGIN INSERT INTO pin_writes VALUES(NEW.remote_id); END;"
+    ).unwrap();
+    let count = || {
+        conn.query_row("SELECT count(*) FROM pin_writes", [], |r| {
+            r.get::<_, u64>(0)
+        })
+        .unwrap()
+    };
+    db.upsert_metadata_batch([]).unwrap();
+    let empty = count();
+    conn.execute("DELETE FROM pin_writes", []).unwrap();
+    // Use the conditional deletion API and final batch from the delta worker.
+    for i in 1..=8 {
+        let r = db.get_by_remote_id(&format!("id{i}")).unwrap().unwrap();
+        db.apply_delta_deletion(&r).unwrap();
+    }
+    let deletes = count();
+    db.upsert_metadata_batch([]).unwrap();
+    assert_eq!((empty, deletes, count()), (0, 0, 0));
+
+    add_dir(db, "p", "/folder");
+    add_file(db, "child", "/folder/child");
+    add_file(db, "dirty", "/folder/dirty");
+    db.mark_dirty_with_size("dirty", 7).unwrap();
+    // Simulate a legacy process stopping between policy commit and repair.
+    conn.execute_batch(
+        "UPDATE files SET pin_explicit=1 WHERE remote_id='p';
+         UPDATE files SET release_pending=1 WHERE remote_id IN ('child','dirty');
+         DELETE FROM pin_writes;",
+    )
+    .unwrap();
+    let reopened = Database::new(db.path());
+    reopened.upsert_metadata_batch([]).unwrap();
+    let child = reopened.get_by_remote_id("child").unwrap().unwrap();
+    assert_eq!(child.pin_origin_remote_id.as_deref(), Some("p"));
+    assert_eq!(child.state, FileState::Hydrating);
+    let dirty = reopened.get_by_remote_id("dirty").unwrap().unwrap();
+    assert_eq!(dirty.state, FileState::Dirty);
+    assert!(dirty.effective_pinned());
+    assert_eq!(reopened.pending_release_count("/folder").unwrap(), 0);
+    assert_eq!(count(), 3);
+    reopened.upsert_metadata_batch([]).unwrap();
+    assert_eq!(count(), 3);
 }

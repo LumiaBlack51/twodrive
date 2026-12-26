@@ -327,6 +327,7 @@ impl App {
                     FileState::Writing
                         | FileState::Dirty
                         | FileState::Uploading
+                        | FileState::Incomplete
                         | FileState::Conflict
                         | FileState::Error
                 )
@@ -340,7 +341,7 @@ impl App {
             .filter_map(|p| fs::metadata(p).ok())
             .map(|m| m.len())
             .sum();
-        let mut waiting: Vec<_> = records.iter().filter(|r| matches!(r.state, FileState::Writing | FileState::Dirty | FileState::Uploading | FileState::Conflict | FileState::Error)).take(30).map(|r| json!({"name":r.metadata.name,"path":r.metadata.path,"kind":"upload","state":if matches!(r.state, FileState::Conflict | FileState::Error) {"需要处理"} else {"等待同步"},"bytes_done":0,"bytes_total":r.metadata.size})).collect();
+        let mut waiting: Vec<_> = records.iter().filter(|r| matches!(r.state, FileState::Writing | FileState::Dirty | FileState::Uploading | FileState::Incomplete | FileState::Conflict | FileState::Error)).take(30).map(|r| json!({"name":r.metadata.name,"path":r.metadata.path,"kind":"upload","state":if matches!(r.state, FileState::Incomplete | FileState::Conflict | FileState::Error) {"需要处理"} else {"等待同步"},"bytes_done":0,"bytes_total":r.metadata.size})).collect();
         waiting.extend(deletes.iter().take(30_usize.saturating_sub(waiting.len())).map(|d| json!({
             "name":d.path.rsplit('/').next().unwrap_or(""),"kind":"delete",
             "state":if matches!(d.failure_kind, Some(twodrive_core::DeleteFailureKind::Permission | twodrive_core::DeleteFailureKind::Authentication | twodrive_core::DeleteFailureKind::Rejected)) {"云端删除被拒绝，任务已保留"} else {"本地已删除，云端删除待确认"},

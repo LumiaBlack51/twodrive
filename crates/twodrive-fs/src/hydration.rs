@@ -92,8 +92,10 @@ fn hydrate_version<B: CloudBackend>(
     let _guard = lock
         .lock()
         .map_err(|_| anyhow::anyhow!("hydration lock poisoned"))?;
-    check_download_generation(db, &record.metadata.remote_id, generation)?;
     let refreshed = db.get_by_remote_id(&record.metadata.remote_id)?;
+    // Recheck after selecting the cache. A replacement between these reads
+    // must invalidate an old deferred open before the cache fast path.
+    check_download_generation(db, &record.metadata.remote_id, generation)?;
     let record = refreshed.as_ref().unwrap_or(record);
 
     if has_existing_cache(record)

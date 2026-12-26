@@ -126,7 +126,7 @@ impl<B: CloudBackend> TwoDriveFs<B> {
             .inodes
             .ino_for_path(&path)
             .ok_or_else(|| anyhow::anyhow!("source inode does not exist"))?;
-        let record = self
+        let mut record = self
             .record_for_ino(ino)
             .map(|record| self.refresh_record(&record))
             .ok_or_else(|| anyhow::anyhow!("source record does not exist"))?;
@@ -145,6 +145,7 @@ impl<B: CloudBackend> TwoDriveFs<B> {
         {
             self.db
                 .mark_state(&record.metadata.remote_id, FileState::Writing)?;
+            record.state = FileState::Writing;
         }
         if let Some(target) = self.db.get_by_path(&new_path)? {
             if target.metadata.remote_id == record.metadata.remote_id {
@@ -167,13 +168,36 @@ impl<B: CloudBackend> TwoDriveFs<B> {
                 .inodes
                 .ino_for_path(&target.metadata.path)
                 .ok_or_else(|| anyhow::anyhow!("target inode does not exist"))?;
+            anyhow::ensure!(
+                record.metadata.path == path
+                    && self
+                        .inodes
+                        .record_for_ino(target_ino)
+                        .is_some_and(|inode| inode.metadata.remote_id == target.metadata.remote_id),
+                "replacement path changed since lookup"
+            );
+            // An online-only rename normally needs no download. Overwriting
+            // another identity is different: the source may be deleted first.
+            if !has_existing_cache(&record) {
+                let cache = self.ensure_cached(&record)?;
+                let hydrated = self
+                    .db
+                    .get_by_remote_id(&record.metadata.remote_id)?
+                    .ok_or_else(|| anyhow::anyhow!("replacement source disappeared"))?;
+                anyhow::ensure!(
+                    hydrated.metadata.path == path
+                        && hydrated.cloud_remote_id == record.cloud_remote_id
+                        && hydrated.metadata.etag == record.metadata.etag
+                        && hydrated.metadata.size == record.metadata.size
+                        && hydrated.cache_path.as_ref() == Some(&cache)
+                        && matches!(hydrated.state, FileState::Cached | FileState::Pinned),
+                    "replacement changed during download"
+                );
+                record = hydrated;
+            }
             let source_cloud_id = record.cloud_remote_id.clone();
             let target_cloud_id = target.cloud_remote_id.clone();
-            let updated = self.db.replace_file_locally(
-                &record.metadata.remote_id,
-                &target.metadata.remote_id,
-                &new_path,
-            )?;
+            let updated = self.db.replace_file_from_snapshot(&record, &target)?;
             self.inodes.remove_ino(target_ino);
             self.inodes.replace_ino_record(ino, updated.clone());
             for handle in self

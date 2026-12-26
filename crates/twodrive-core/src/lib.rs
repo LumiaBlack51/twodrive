@@ -28,7 +28,7 @@ pub use domain::{
 };
 pub use known_folders::{
     KnownFolderDiagnostic, KnownFolderSourceState, expand_known_folder_home,
-    inspect_known_folder_source, known_folder_diagnostics,
+    inspect_known_folder_source, known_folder_diagnostics, known_folder_sources,
 };
 pub use paths::{AppPaths, join_cloud_path, normalize_cloud_path};
 pub use time::{now_unix, parse_duration_seconds};
