@@ -1485,6 +1485,82 @@ fn parent_receipt_wakes_children_that_already_yielded_without_a_recovery_scan() 
 }
 
 #[test]
+fn parent_receipt_requeues_an_active_child_but_not_a_sibling_subtree() -> anyhow::Result<()> {
+    use crate::upload_queue::run_upload_worker;
+
+    let root = tempfile::tempdir()?;
+    let db = Database::new(root.path().join("handoff.sqlite3"));
+    db.init()?;
+    let backend = Arc::new(MockBackend::new());
+    let parent = "local-upload-handoff-parent";
+    let child = "local-upload-handoff-child";
+    let sibling = "local-upload-handoff-other";
+    db.create_local_directory(parent, "/plan")?;
+    db.create_local_directory(child, "/plan/sub")?;
+    db.create_local_directory(sibling, "/plan-b")?;
+    db.create_local_directory("local-upload-handoff-deep", "/plan-b/sub")?;
+
+    let (sender, receiver) = mpsc::channel();
+    let receiver = Arc::new(Mutex::new(receiver));
+    let queue = UploadQueue {
+        sender,
+        pending: Arc::new(Mutex::new(HashMap::new())),
+    };
+    // Stop the child worker between its decision to yield and the drop of
+    // its in-flight guard. No timing assumptions or periodic recovery.
+    queue.send(UploadCommand::Upload(child.to_owned()))?;
+    let command = receiver.lock().unwrap().try_recv()?;
+    let active = UploadRun::start(&queue, &command).unwrap();
+    let job = db.pending_metadata_operation(child)?.unwrap();
+    assert!(!recover_pending_metadata_record(
+        &db,
+        backend.as_ref(),
+        &job
+    )?);
+
+    // FIFO shutdown makes the other worker return after the acknowledgement
+    // and before it could consume an accidentally queued sibling.
+    queue.send(UploadCommand::Upload(parent.to_owned()))?;
+    queue.send(UploadCommand::Shutdown)?;
+    let args = (
+        db.clone(),
+        root.path().to_owned(),
+        backend.clone(),
+        receiver.clone(),
+        queue.clone(),
+    );
+    thread::spawn(move || run_upload_worker(args.0, args.1, args.2, args.3, args.4))
+        .join()
+        .unwrap();
+    assert!(db.pending_metadata_operation(parent)?.is_none());
+    let pending = queue.pending.lock().unwrap().clone();
+    assert_eq!(pending, HashMap::from([(active.key.clone(), true)]));
+    assert!(matches!(
+        receiver.lock().unwrap().try_recv(),
+        Err(mpsc::TryRecvError::Empty)
+    ));
+
+    drop(active);
+    queue.send(UploadCommand::Shutdown)?;
+    run_upload_worker(
+        db.clone(),
+        root.path().to_owned(),
+        backend.clone(),
+        receiver,
+        queue,
+    );
+    assert!(db.pending_metadata_operation(child)?.is_none());
+    assert!(backend.get_metadata_by_path("/plan/sub")?.unwrap().is_dir);
+    assert!(backend.get_metadata_by_path("/plan-b")?.is_none());
+    assert!(db.pending_metadata_operation(sibling)?.is_some());
+    assert!(
+        db.pending_metadata_operation("local-upload-handoff-deep")?
+            .is_some()
+    );
+    Ok(())
+}
+
+#[test]
 fn child_sync_waits_for_parent_move_and_rejects_stale_jobs() {
     let root = test_root("child-sync-parent-move");
     fs::create_dir_all(&root).unwrap();
