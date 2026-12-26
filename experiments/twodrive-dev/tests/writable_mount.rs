@@ -444,3 +444,128 @@ fn snapshot_rename_default_provider_checks_version_and_never_overwrites_a_target
     assert!(p.get_metadata_by_path("/new-name").unwrap().is_none());
     assert_eq!(p.download(&old.remote_id).unwrap(), b"external version");
 }
+
+fn observed_rows(spool: &std::path::Path, path: &str) -> i64 {
+    rusqlite::Connection::open(spool.join("observed.sqlite3"))
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM versions WHERE path=?1",
+            [path],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+#[test]
+fn delayed_get_cannot_revive_a_deleted_or_moved_observation() {
+    use std::{
+        sync::{
+            Mutex,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
+        time::Duration,
+    };
+    for method in ["DELETE", "MOVE"] {
+        let dir = tempfile::tempdir().unwrap();
+        let spool = dir.path().join("recovery");
+        let mut p = OpaqueProvider::default();
+        let path = "/file.txt";
+        p.upload(path, b"old".to_vec()).unwrap();
+        let armed = Arc::new(AtomicBool::new(false));
+        let delay = armed.clone();
+        let (ready, waiting) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let blocked = Mutex::new(blocked);
+        let limit = Duration::from_secs(15);
+        p.after_metadata = Some(Arc::new(move |key| {
+            if key == path && delay.swap(false, Ordering::SeqCst) {
+                ready.send(())?;
+                blocked.lock().unwrap().recv_timeout(limit)?;
+            }
+            Ok(())
+        }));
+        let c = Client::builder().no_proxy().timeout(limit).build().unwrap();
+        {
+            let bridge =
+                Bridge::start_writable(Backend::new(p.clone()), dir.path(), &spool).unwrap();
+            assert_eq!(
+                call(&c, &bridge, Method::GET, path, "").text().unwrap(),
+                "old"
+            );
+            assert_eq!(observed_rows(&spool, path), 1);
+            armed.store(true, Ordering::SeqCst);
+            std::thread::scope(|scope| {
+                let read = scope.spawn(|| call(&c, &bridge, Method::GET, path, "").status());
+                waiting.recv_timeout(limit).unwrap();
+                let response = c
+                    .request(
+                        method.parse().unwrap(),
+                        format!("http://{}{path}", bridge.address),
+                    )
+                    .bearer_auth(&bridge.token)
+                    .header("Destination", format!("http://{}/new-name", bridge.address))
+                    .send()
+                    .unwrap();
+                assert_eq!(response.status(), 204);
+                assert_eq!(observed_rows(&spool, path), 0);
+                release.send(()).unwrap();
+                let stale = read.join().unwrap();
+                assert_eq!(
+                    observed_rows(&spool, path),
+                    0,
+                    "revived after {method}, late GET {stale}"
+                );
+                assert_eq!(stale, 404);
+            });
+            assert_eq!(call(&c, &bridge, Method::GET, path, "").status(), 404);
+        }
+        let bridge = Bridge::start_writable(Backend::new(p.clone()), dir.path(), &spool).unwrap();
+        assert_eq!(call(&c, &bridge, Method::PUT, path, "new").status(), 201);
+        assert_eq!(
+            call(&c, &bridge, Method::GET, path, "").text().unwrap(),
+            "new"
+        );
+        assert_eq!(
+            twodrive_dev::mount_write::recovery_status(&spool).unwrap()["files"],
+            0
+        );
+    }
+}
+
+#[test]
+fn failed_parent_refresh_cannot_undo_a_confirmed_delete() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let spool = dir.path().join("recovery");
+    let mut p = OpaqueProvider::default();
+    let path = "/parent/file.txt";
+    p.create_folder("/parent").unwrap();
+    p.upload(path, b"old".to_vec()).unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    p.after_metadata = Some(Arc::new(move |key| {
+        if key == "/parent" && count.fetch_add(1, Ordering::SeqCst) == 0 {
+            anyhow::bail!("injected parent refresh error");
+        }
+        Ok(())
+    }));
+    let c = Client::builder().no_proxy().build().unwrap();
+    let bridge = Bridge::start_writable(Backend::new(p.clone()), dir.path(), &spool).unwrap();
+    assert_eq!(
+        call(&c, &bridge, Method::GET, path, "").text().unwrap(),
+        "old"
+    );
+    let result = call(&c, &bridge, Method::DELETE, path, "").status();
+    assert!(p.get_metadata_by_path(path).unwrap().is_none());
+    assert_eq!(observed_rows(&spool, path), 0, "DELETE {result}");
+    assert_eq!(result, 204);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(observed_rows(&spool, "/parent"), 1);
+    assert_eq!(call(&c, &bridge, Method::GET, path, "").status(), 404);
+    assert_eq!(call(&c, &bridge, Method::PUT, path, "new").status(), 201);
+    assert_eq!(
+        twodrive_dev::mount_write::recovery_status(&spool).unwrap()["files"],
+        0
+    );
+}

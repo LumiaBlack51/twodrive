@@ -221,7 +221,16 @@ pub trait Provider: CloudBackend {
             self.get_metadata_by_path(to)?.is_none(),
             "目标已存在，拒绝覆盖"
         );
-        self.rename(id, to)
+        self.rename_checked(&current, to)
+    }
+    /// Keep the checked source through the final request. Adapters with
+    /// conditional namespace operations can bind the source version there.
+    /// The default preserves the existing opaque-ID contract for manual APIs.
+    fn rename_checked(&self, source: &MetadataEntry, to: &str) -> anyhow::Result<MetadataEntry> {
+        self.rename(&source.remote_id, to)
+    }
+    fn delete_checked(&self, source: &MetadataEntry) -> anyhow::Result<()> {
+        self.delete(&source.remote_id)
     }
     fn upload_controlled(
         &self,
@@ -500,6 +509,13 @@ impl Backend {
             "无效的移动目标"
         );
         self.inner.rename_snapshot(path, to, id, version, directory)
+    }
+    pub(crate) fn delete_checked(&self, source: &MetadataEntry) -> anyhow::Result<()> {
+        self.check_write()?;
+        ensure!(self.capabilities().delete, "此连接不支持删除");
+        valid_path(&source.path)?;
+        ensure!(source.path != "/", "不能删除共享根目录");
+        self.inner.delete_checked(source)
     }
     pub fn delete_path(&self, path: &str) -> anyhow::Result<()> {
         ensure!(path != "/", "不能删除共享根目录");

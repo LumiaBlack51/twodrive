@@ -5,6 +5,7 @@ mod activity;
 mod cache_controls;
 mod cache_io;
 mod conflicts;
+mod create_upload;
 #[cfg(unix)]
 mod directory_refresh;
 #[cfg(unix)]

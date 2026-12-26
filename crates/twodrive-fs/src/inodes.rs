@@ -7,101 +7,105 @@ use twodrive_core::{FileRecord, MetadataEntry, normalize_cloud_path};
 use crate::cache_io::{current_gid, current_uid};
 use crate::filesystem::ROOT_INO;
 
+#[derive(Debug, Clone, Default)]
+struct References {
+    lookups: u64,
+    handles: u64,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct InodeTable {
     pub(crate) next_ino: u64,
     pub(crate) path_by_ino: HashMap<u64, String>,
     pub(crate) ino_by_path: HashMap<String, u64>,
     pub(crate) record_by_ino: HashMap<u64, FileRecord>,
-    pub(crate) children_by_parent_ino: HashMap<u64, Vec<(u64, FileRecord)>>,
+    // Only linked entries belong to these two indexes. A detached inode may
+    // still have a cached record while the kernel or an open handle owns it.
+    parent_by_ino: HashMap<u64, u64>,
+    children_by_parent_ino: HashMap<u64, HashSet<u64>>,
+    references: HashMap<u64, References>,
 }
 
 impl InodeTable {
     pub(crate) fn new(records: &[FileRecord]) -> Self {
-        let mut path_by_ino = HashMap::from([(ROOT_INO, "/".to_string())]);
-        let mut ino_by_path = HashMap::from([("/".to_string(), ROOT_INO)]);
-        let mut record_by_ino = HashMap::new();
-        let mut sorted_records = records.to_vec();
-        sorted_records.sort_by(|left, right| left.metadata.path.cmp(&right.metadata.path));
-
-        for (next_ino, record) in (ROOT_INO + 1..).zip(sorted_records) {
-            let path = record.metadata.path.clone();
-            path_by_ino.insert(next_ino, path.clone());
-            ino_by_path.insert(path, next_ino);
-            record_by_ino.insert(next_ino, record);
+        let mut table = Self {
+            next_ino: ROOT_INO + 1,
+            path_by_ino: HashMap::from([(ROOT_INO, "/".to_string())]),
+            ino_by_path: HashMap::from([("/".to_string(), ROOT_INO)]),
+            record_by_ino: HashMap::new(),
+            parent_by_ino: HashMap::new(),
+            children_by_parent_ino: HashMap::new(),
+            references: HashMap::new(),
+        };
+        let mut records = records.to_vec();
+        // A directory sorts before its descendants, so parent links can be
+        // established while assigning monotonically increasing inode numbers.
+        records.sort_by(|left, right| left.metadata.path.cmp(&right.metadata.path));
+        for record in records {
+            table.insert_or_update(record);
         }
-
-        let mut children_by_parent_ino: HashMap<u64, Vec<(u64, FileRecord)>> = HashMap::new();
-        for (child_ino, record) in &record_by_ino {
-            let parent_ino = parent_ino_for_path(&ino_by_path, &record.metadata.path);
-            children_by_parent_ino
-                .entry(parent_ino)
-                .or_default()
-                .push((*child_ino, record.clone()));
-        }
-        for children in children_by_parent_ino.values_mut() {
-            children.sort_by(|(_, left), (_, right)| {
-                right
-                    .metadata
-                    .is_dir
-                    .cmp(&left.metadata.is_dir)
-                    .then_with(|| {
-                        left.metadata
-                            .name
-                            .to_lowercase()
-                            .cmp(&right.metadata.name.to_lowercase())
-                    })
-                    .then_with(|| left.metadata.name.cmp(&right.metadata.name))
-            });
-        }
-
-        Self {
-            next_ino: records.len() as u64 + ROOT_INO + 1,
-            path_by_ino,
-            ino_by_path,
-            record_by_ino,
-            children_by_parent_ino,
-        }
+        table
     }
 
     pub(crate) fn refresh_children(&mut self, parent_path: &str, records: Vec<FileRecord>) {
-        let Some(parent_ino) = self.ino_for_path(parent_path) else {
+        let Some(parent) = self.ino_for_path(parent_path) else {
             return;
         };
-        let mut children = Vec::with_capacity(records.len());
+        let mut previous = self
+            .children_by_parent_ino
+            .remove(&parent)
+            .unwrap_or_default();
         for record in records {
-            let ino = self
-                .ino_for_path(&record.metadata.path)
-                .filter(|ino| {
-                    self.record_by_ino.get(ino).is_some_and(|cached| {
-                        cached.metadata.remote_id == record.metadata.remote_id
-                    })
-                })
-                .unwrap_or_else(|| {
-                    let ino = self.next_ino;
-                    self.next_ino += 1;
-                    ino
-                });
-            self.path_by_ino.insert(ino, record.metadata.path.clone());
-            self.ino_by_path.insert(record.metadata.path.clone(), ino);
-            self.record_by_ino.insert(ino, record.clone());
-            children.push((ino, record));
+            let ino = self.insert_or_update(record);
+            previous.remove(&ino);
         }
-        let present: HashSet<u64> = children.iter().map(|(ino, _)| *ino).collect();
-        if let Some(previous) = self.children_by_parent_ino.get(&parent_ino) {
-            for (ino, record) in previous {
-                if !present.contains(ino)
-                    && self.ino_by_path.get(&record.metadata.path) == Some(ino)
-                {
-                    self.ino_by_path.remove(&record.metadata.path);
-                }
-            }
+        for ino in previous {
+            self.remove_ino(ino);
         }
-        self.children_by_parent_ino.insert(parent_ino, children);
+    }
+
+    pub(crate) fn remember_lookup(&mut self, ino: u64) {
+        self.references.entry(ino).or_default().lookups += 1;
+    }
+
+    pub(crate) fn forget(&mut self, ino: u64, nlookup: u64) {
+        if let Some(counts) = self.references.get_mut(&ino) {
+            counts.lookups = counts.lookups.saturating_sub(nlookup);
+            self.reclaim(ino);
+        }
+    }
+
+    pub(crate) fn open_handle(&mut self, ino: u64) {
+        self.references.entry(ino).or_default().handles += 1;
+    }
+
+    pub(crate) fn close_handle(&mut self, ino: u64) {
+        if let Some(counts) = self.references.get_mut(&ino) {
+            counts.handles -= 1;
+            self.reclaim(ino);
+        }
+    }
+
+    fn reclaim(&mut self, ino: u64) {
+        if self
+            .references
+            .get(&ino)
+            .is_some_and(|r| r.lookups != 0 || r.handles != 0)
+        {
+            return;
+        }
+        self.references.remove(&ino);
+        if ino != ROOT_INO && !self.parent_by_ino.contains_key(&ino) {
+            self.path_by_ino.remove(&ino);
+            self.record_by_ino.remove(&ino);
+        }
     }
 
     pub(crate) fn path_for_ino(&self, ino: u64) -> Option<&str> {
-        self.path_by_ino.get(&ino).map(String::as_str)
+        // A retained, replaced directory must not authorize lookups or
+        // mutations below the new owner's path.
+        let path = self.path_by_ino.get(&ino)?;
+        (self.ino_by_path.get(path) == Some(&ino)).then_some(path)
     }
 
     pub(crate) fn ino_for_path(&self, path: &str) -> Option<u64> {
@@ -109,9 +113,10 @@ impl InodeTable {
     }
 
     pub(crate) fn ino_for_remote_id(&self, remote_id: &str) -> Option<u64> {
-        self.record_by_ino
-            .iter()
-            .find_map(|(ino, record)| (record.metadata.remote_id == remote_id).then_some(*ino))
+        self.record_by_ino.iter().find_map(|(ino, record)| {
+            (record.metadata.remote_id == remote_id && self.parent_by_ino.contains_key(ino))
+                .then_some(*ino)
+        })
     }
 
     pub(crate) fn record_for_ino(&self, ino: u64) -> Option<&FileRecord> {
@@ -119,47 +124,63 @@ impl InodeTable {
     }
 
     pub(crate) fn insert_or_update(&mut self, record: FileRecord) -> u64 {
-        if let Some(ino) = self.ino_for_path(&record.metadata.path).filter(|ino| {
-            self.record_by_ino
-                .get(ino)
-                .is_some_and(|cached| cached.metadata.remote_id == record.metadata.remote_id)
-        }) {
-            self.replace_ino_record(ino, record);
-            return ino;
-        }
-
-        let ino = self.next_ino;
-        self.next_ino += 1;
-        self.path_by_ino.insert(ino, record.metadata.path.clone());
-        self.ino_by_path.insert(record.metadata.path.clone(), ino);
-        self.record_by_ino.insert(ino, record.clone());
-        let parent_ino = parent_ino_for_path(&self.ino_by_path, &record.metadata.path);
-        self.children_by_parent_ino
-            .entry(parent_ino)
-            .or_default()
-            .push((ino, record));
+        let ino = self
+            .ino_for_path(&record.metadata.path)
+            .filter(|ino| {
+                self.record_by_ino
+                    .get(ino)
+                    .is_some_and(|cached| cached.metadata.remote_id == record.metadata.remote_id)
+            })
+            .unwrap_or_else(|| {
+                let ino = self.next_ino;
+                self.next_ino += 1;
+                ino
+            });
+        self.bind(ino, record);
         ino
     }
 
-    pub(crate) fn replace_ino_record(&mut self, ino: u64, record: FileRecord) {
-        let previous_path = self.path_by_ino.insert(ino, record.metadata.path.clone());
-        if let Some(previous_path) = previous_path {
-            let previous_parent = parent_ino_for_path(&self.ino_by_path, &previous_path);
-            if let Some(children) = self.children_by_parent_ino.get_mut(&previous_parent) {
-                children.retain(|(child_ino, _)| *child_ino != ino);
-            }
-            if self.ino_by_path.get(&previous_path) == Some(&ino) {
-                self.ino_by_path.remove(&previous_path);
-            }
-        }
-        self.ino_by_path.insert(record.metadata.path.clone(), ino);
-        self.record_by_ino.insert(ino, record.clone());
+    // A deferred lookup reserved a fresh number before the worker replied.
+    // Ordinary descriptor updates must still refuse to relink retired inodes.
+    pub(crate) fn complete_lookup(&mut self, ino: u64, record: FileRecord) {
+        self.bind(ino, record);
+        self.remember_lookup(ino);
+    }
 
-        let parent_ino = parent_ino_for_path(&self.ino_by_path, &record.metadata.path);
+    pub(crate) fn replace_ino_record(&mut self, ino: u64, record: FileRecord) {
+        // A late update from an old descriptor cannot reattach a retired
+        // inode, even when the path has since acquired another owner.
+        if self.parent_by_ino.contains_key(&ino) {
+            self.bind(ino, record);
+        }
+    }
+
+    fn bind(&mut self, ino: u64, record: FileRecord) {
+        let path = &record.metadata.path;
+        if let Some(&old) = self.ino_by_path.get(path)
+            && old != ino
+        {
+            self.remove_ino(old);
+        }
+        let parent = parent_ino_for_path(&self.ino_by_path, path);
+        if let Some(previous) = self.parent_by_ino.insert(ino, parent)
+            && previous != parent
+            && let Some(children) = self.children_by_parent_ino.get_mut(&previous)
+        {
+            children.remove(&ino);
+        }
         self.children_by_parent_ino
-            .entry(parent_ino)
+            .entry(parent)
             .or_default()
-            .push((ino, record));
+            .insert(ino);
+        if let Some(previous) = self.path_by_ino.insert(ino, path.clone())
+            && previous != *path
+            && self.ino_by_path.get(&previous) == Some(&ino)
+        {
+            self.ino_by_path.remove(&previous);
+        }
+        self.ino_by_path.insert(path.clone(), ino);
+        self.record_by_ino.insert(ino, record);
     }
 
     pub(crate) fn set_size(&mut self, ino: u64, size: u64) {
@@ -175,15 +196,25 @@ impl InodeTable {
     }
 
     pub(crate) fn remove_ino(&mut self, ino: u64) {
-        if let Some(path) = self.path_by_ino.remove(&ino)
-            && self.ino_by_path.get(&path) == Some(&ino)
-        {
-            self.ino_by_path.remove(&path);
-        }
-        self.record_by_ino.remove(&ino);
-        self.children_by_parent_ino.remove(&ino);
-        for children in self.children_by_parent_ino.values_mut() {
-            children.retain(|(child_ino, _)| *child_ino != ino);
+        // Walk only the detached subtree, without recursing or scanning all
+        // other directories for every disappearing child.
+        let mut pending = vec![ino];
+        while let Some(ino) = pending.pop() {
+            let Some(parent) = self.parent_by_ino.remove(&ino) else {
+                continue;
+            };
+            if let Some(children) = self.children_by_parent_ino.get_mut(&parent) {
+                children.remove(&ino);
+            }
+            if let Some(children) = self.children_by_parent_ino.remove(&ino) {
+                pending.extend(children);
+            }
+            if let Some(path) = self.path_by_ino.get(&ino)
+                && self.ino_by_path.get(path) == Some(&ino)
+            {
+                self.ino_by_path.remove(path);
+            }
+            self.reclaim(ino);
         }
     }
 
@@ -193,10 +224,9 @@ impl InodeTable {
             .get(&ino)
             .into_iter()
             .flatten()
-            .filter_map(|(ino, _)| {
+            .filter_map(|ino| {
                 self.record_by_ino
                     .get(ino)
-                    .filter(|record| self.ino_by_path.get(&record.metadata.path) == Some(ino))
                     .cloned()
                     .map(|record| (*ino, record))
             })

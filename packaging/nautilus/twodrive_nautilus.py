@@ -13,19 +13,22 @@ from pathlib import Path
 import re
 import stat
 import urllib.request
+from collections import OrderedDict
 
 import gi
 gi.require_version("Nautilus", "4.0")
 from gi.repository import Gio, GLib, GObject, Nautilus
 
-STATUS_CACHE = {}
+STATUS_CACHE = OrderedDict()
+MAX_STATUS_CACHE = 2000
 DAV_ONLY = Path(__file__).name == "twodrive_dav_nautilus.py"
 DAV_CONTROL = "user.twodrive.dav-controls"
 DAV_CONTROL_KEYS = set()
 STATUS_CACHE_TTL = 2.0
 TRANSIENT_STATES = {}
 TRANSIENT_TTL = 60.0
-TRACKED_FILES = {}
+TRACKED_FILES = OrderedDict()
+PENDING_STATES = OrderedDict()
 TRACKED_TTL = 600.0
 MAX_TRACKED_FILES = 500
 REFRESH_INTERVAL_MS = 1500
@@ -34,7 +37,7 @@ POLL_IN_PROGRESS = False
 POLL_QUEUED = False
 PATH_CACHE = {}
 PATH_CACHE_TTL = 10.0
-PENDING_PATHS = {}
+PENDING_PATHS = OrderedDict()
 PATH_READ_IN_PROGRESS = False
 PATH_READ_QUEUED = False
 STATE_LOCK = threading.Lock()
@@ -144,8 +147,6 @@ def cloud_path(file_info):
     if cached and time.monotonic() - cached[0] < PATH_CACHE_TTL:
         return cached[1]
     PENDING_PATHS[path] = file_info
-    if len(PENDING_PATHS) > MAX_TRACKED_FILES:
-        PENDING_PATHS.pop(next(iter(PENDING_PATHS)))
     queue_path_read()
     return None
 
@@ -161,8 +162,11 @@ def queue_path_read():
 def resolve_pending_paths():
     global PATH_READ_QUEUED, PATH_READ_IN_PROGRESS
     PATH_READ_QUEUED = False
-    pending = dict(PENDING_PATHS)
-    PENDING_PATHS.clear()
+    # Bound each helper request, not the number of first visits awaiting it.
+    pending = {}
+    while PENDING_PATHS and len(pending) < MAX_TRACKED_FILES:
+        path, file_info = PENDING_PATHS.popitem(last=False)
+        pending[path] = file_info
     if not pending:
         return False
     PATH_READ_IN_PROGRESS = True
@@ -191,7 +195,7 @@ def resolve_pending_paths():
 
 
 def aggregate_directory_flags(directory_state, has_error, has_syncing, has_local, has_pending_release=False, has_pending_pin=False):
-    if directory_state in {"conflict", "error"} or has_error:
+    if directory_state in {"conflict", "error", "incomplete"} or has_error:
         return "error"
     if has_syncing:
         return "uploading_release_pending" if has_pending_release else "uploading"
@@ -212,7 +216,7 @@ def directory_state_for(conn, path, state):
             EXISTS(
                 SELECT 1 FROM files
                 WHERE is_dir = 0 AND path >= ? AND path < ?
-                  AND state IN ('conflict', 'error')
+                  AND state IN ('conflict', 'error', 'incomplete')
             ),
             EXISTS(
                 SELECT 1 FROM files
@@ -271,6 +275,7 @@ def emblems_for_state(state):
         "cached": "emblem-twodrive-synced",
         "synced": "emblem-twodrive-synced",
         "pinned": "emblem-twodrive-pinned",
+        "incomplete": "emblem-twodrive-error",
         "conflict": "emblem-twodrive-error",
         "error": "emblem-twodrive-error",
     }.get(state)
@@ -353,22 +358,28 @@ def start_refresh_timer():
     GLib.timeout_add(REFRESH_INTERVAL_MS, poll_tracked_files)
 
 
-def register_file_info(path, file_info, state):
+def register_file_info(path, file_info, state, needs_read):
     now = time.monotonic()
     with STATE_LOCK:
-        TRACKED_FILES[path] = {
-            "file_info": file_info,
-            "state": state,
-            "seen": now,
-        }
+        entry = {"file_info": file_info, "state": state, "seen": now}
+        TRACKED_FILES[path] = entry
+        TRACKED_FILES.move_to_end(path)
         if len(TRACKED_FILES) > MAX_TRACKED_FILES:
-            oldest = sorted(
-                TRACKED_FILES.items(),
-                key=lambda item: item[1].get("seen", 0),
-            )
-            for old_path, _entry in oldest[: len(TRACKED_FILES) - MAX_TRACKED_FILES]:
-                TRACKED_FILES.pop(old_path, None)
+            TRACKED_FILES.popitem(last=False)
+        # A file still needs its first answer even if it leaves the polling
+        # window before the next idle callback or while the helper is running.
+        if needs_read:
+            PENDING_STATES[path] = entry
     start_refresh_timer()
+    if needs_read:
+        queue_state_poll()
+
+
+def cache_status_locked(path, now, data):
+    STATUS_CACHE[path] = (now, data)
+    STATUS_CACHE.move_to_end(path)
+    if len(STATUS_CACHE) > MAX_STATUS_CACHE:
+        STATUS_CACHE.popitem(last=False)
 
 
 def status_for(path):
@@ -405,7 +416,7 @@ def status_for(path):
     except Exception:
         pass
     with STATE_LOCK:
-        STATUS_CACHE[path] = (now, data)
+        cache_status_locked(path, now, data)
     return data
 
 
@@ -753,7 +764,7 @@ def read_helper_async(paths, callback, operation):
 def queue_state_poll():
     global POLL_QUEUED
     with STATE_LOCK:
-        if POLL_QUEUED:
+        if POLL_QUEUED or POLL_IN_PROGRESS:
             return
         POLL_QUEUED = True
 
@@ -773,46 +784,57 @@ def poll_tracked_files():
     with STATE_LOCK:
         if POLL_IN_PROGRESS:
             return True
+        now = time.monotonic()
+        for path, entry in list(TRACKED_FILES.items()):
+            if now - entry["seen"] > TRACKED_TTL:
+                TRACKED_FILES.pop(path)
+        # Cache entries can outlive their tracked file. Expire them even when
+        # no files remain to poll, keeping recent badges across helper failures.
+        for path, (updated, _) in list(STATUS_CACHE.items()):
+            if path not in TRACKED_FILES and now - updated >= STATUS_CACHE_TTL:
+                STATUS_CACHE.pop(path)
+        for path, (updated, _) in list(TRANSIENT_STATES.items()):
+            if now - updated >= TRANSIENT_TTL:
+                TRANSIENT_STATES.pop(path)
+
+        batch = {}
+        while PENDING_STATES and len(batch) < MAX_TRACKED_FILES:
+            path, entry = PENDING_STATES.popitem(last=False)
+            if now - entry["seen"] <= TRACKED_TTL:
+                batch[path] = entry
+        if not batch:
+            batch = dict(TRACKED_FILES)
+        if not batch:
+            return True
         POLL_IN_PROGRESS = True
-        paths = list(TRACKED_FILES)
 
     def finished(states):
         global POLL_IN_PROGRESS
         try:
-            refresh_tracked_states(states)
+            refresh_tracked_states(states, batch)
         finally:
-            POLL_IN_PROGRESS = False
+            with STATE_LOCK:
+                POLL_IN_PROGRESS = False
+                pending = bool(PENDING_STATES)
+            if pending:
+                queue_state_poll()
 
-    if paths:
-        read_states_async(paths, finished)
-    else:
-        POLL_IN_PROGRESS = False
+    read_states_async(list(batch), finished)
     return True
 
 
-def refresh_tracked_states(db_states):
-    now = time.monotonic()
-    with STATE_LOCK:
-        stale = [
-            path
-            for path, entry in TRACKED_FILES.items()
-            if now - entry.get("seen", 0) > TRACKED_TTL
-        ]
-        for path in stale:
-            TRACKED_FILES.pop(path, None)
-            STATUS_CACHE.pop(path, None)
-            TRANSIENT_STATES.pop(path, None)
-        tracked = [
-            (path, entry["file_info"], entry.get("state", "unknown"))
-            for path, entry in TRACKED_FILES.items()
-        ]
-
+def refresh_tracked_states(db_states, batch=None):
     refresh_targets = []
     now = time.monotonic()
     with STATE_LOCK:
-        for path, file_info, _old_state in tracked:
-            entry = TRACKED_FILES.get(path)
-            if not entry:
+        # Only process the requested paths. Newly registered files must not
+        # acquire a fresh "unknown" cache entry from an older batch.
+        if batch is None:
+            batch = TRACKED_FILES
+        for path, entry in batch.items():
+            # A repeated provider call can replace the FileInfo during a read.
+            entry = PENDING_STATES.get(path) or TRACKED_FILES.get(path, entry)
+            if now - entry["seen"] > TRACKED_TTL:
                 continue
 
             transient = TRANSIENT_STATES.get(path)
@@ -831,9 +853,9 @@ def refresh_tracked_states(db_states):
 
             if state != entry.get("state"):
                 entry["state"] = state
-                refresh_targets.append(file_info)
+                refresh_targets.append(entry["file_info"])
                 log(f"state changed path={'dav-item' if path.startswith('dav:') else path} state={state}")
-            STATUS_CACHE[path] = (now, {"state": state})
+            cache_status_locked(path, now, {"state": state})
 
     for file_info in refresh_targets:
         refresh_file(file_info)
@@ -902,9 +924,13 @@ def run_action(action, paths, file_infos):
 
     if action == "sync":
         def sync_finished(result):
-            log(f"sync rc={result.returncode} output={result.stdout.strip()[:500]}")
+            output = (result.stdout or "").strip()
+            log(f"sync rc={result.returncode} output={output[:500]}")
             clear_transient(paths)
-            notify("TwoDrive sync", result.stdout.strip() or "sync finished")
+            if result.returncode:
+                notify("TwoDrive sync failed", output or f"Command exited with status {result.returncode}")
+            else:
+                notify("TwoDrive sync", output or "sync finished")
             schedule_refreshes(file_infos)
 
         run_local_async(["sync"], sync_finished)
@@ -1124,11 +1150,10 @@ class TwoDriveExtension(GObject.GObject, Nautilus.MenuProvider, Nautilus.InfoPro
             cached = STATUS_CACHE.get(path)
             state = (transient[1] if transient and time.monotonic() - transient[0] < TRANSIENT_TTL
                      else cached[1].get("state", "unknown") if cached else "unknown")
-        register_file_info(path, file_info, state)
+        needs_read = not cached or time.monotonic() - cached[0] >= STATUS_CACHE_TTL
+        register_file_info(path, file_info, state, needs_read)
         for emblem in emblems_for_state(state):
             file_info.add_emblem(emblem)
-        if not cached or time.monotonic() - cached[0] >= STATUS_CACHE_TTL:
-            queue_state_poll()
         return Nautilus.OperationResult.COMPLETE
 
 

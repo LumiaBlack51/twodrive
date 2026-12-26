@@ -7,17 +7,132 @@ use crate::paths::normalize_cloud_path;
 use crate::{FileRecord, FileState, now_unix};
 
 impl Database {
+    /// A later sync or close only confirms the bytes that did reach the cache.
+    /// Bind the failure to this cache, never to an open but replaced inode.
+    pub fn mark_incomplete_write(
+        &self,
+        id: &str,
+        cache: &Path,
+        size: Option<u64>,
+    ) -> anyhow::Result<()> {
+        if let Err(err) = self.store_incomplete_write(id, cache, size) {
+            // A rejected publication may be a lost cache binding. Do not
+            // leave a path-only marker for a different owner. If SQLite
+            // cannot even confirm ownership, retain the fail-closed fallback.
+            if let Ok(row) = self.get_by_remote_id(id)
+                && row.as_ref().and_then(|r| r.cache_path.as_deref()) != Some(cache)
+            {
+                return Err(err);
+            }
+            // SQLite can also be out of space. An empty file on the cache
+            // volume normally needs no data blocks. Fail closed on the marker
+            // until SQLite records the error at close or startup.
+            let marker = cache.with_added_extension("twodrive-incomplete");
+            match fs::File::create_new(marker) {
+                Ok(file) => {
+                    file.sync_all()?;
+                    #[cfg(unix)]
+                    if let Some(parent) = cache.parent() {
+                        fs::File::open(parent)?.sync_all()?;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => {
+                    return Err(err.context(format!("cannot preserve failed write marker: {e}")));
+                }
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub(super) fn write_failure_pending(cache: &Path) -> anyhow::Result<bool> {
+        match fs::symlink_metadata(cache.with_added_extension("twodrive-incomplete")) {
+            Ok(m) => {
+                anyhow::ensure!(m.is_file() && m.len() == 0, "unexpected failure marker");
+                Ok(true)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn recover_write_failure(&self, id: &str, cache: &Path) -> anyhow::Result<bool> {
+        if !Self::write_failure_pending(cache)? {
+            return Ok(false);
+        }
+        let size = cache.metadata().ok().map(|m| m.len());
+        self.store_incomplete_write(id, cache, size)?;
+        fs::remove_file(cache.with_added_extension("twodrive-incomplete"))?;
+        Ok(true)
+    }
+
+    fn store_incomplete_write(
+        &self,
+        id: &str,
+        cache: &Path,
+        size: Option<u64>,
+    ) -> anyhow::Result<()> {
+        let changed = self.connect()?.execute(
+            "UPDATE files SET state='incomplete', size=COALESCE(?3,size), modified_unix=?4,
+             cache_accessed_unix=?4 WHERE remote_id=?1 AND cache_path=?2 AND is_dir=0",
+            params![id, cache.to_string_lossy(), size, now_unix()],
+        )?;
+        anyhow::ensure!(
+            changed == 1,
+            "failed write cache no longer belongs to the file"
+        );
+        Ok(())
+    }
+
+    /// An explicit zero-length truncate discards all bytes from the failed
+    /// generation. Never lift the block on open, before truncate succeeds.
+    pub fn reset_incomplete_write(&self, id: &str, path: &str, cache: &Path) -> anyhow::Result<()> {
+        self.recover_write_failure(id, cache)?;
+        let state = if self.excludes_file_name(&crate::paths::cloud_name(path)) {
+            "local_only"
+        } else {
+            "writing"
+        };
+        self.connect()?.execute(
+            "UPDATE files SET state=?3, size=0, modified_unix=?4
+             WHERE remote_id=?1 AND cache_path=?2 AND state='incomplete' AND path=?5",
+            params![id, cache.to_string_lossy(), state, now_unix(), path],
+        )?;
+        Ok(())
+    }
+
     /// Claim the inspected cache/remote baseline before a delayed first write.
     /// A concurrent delta or upload completion must not supply a newer ETag
     /// for bytes that were opened from an older cached version.
     /// A worker merely starting this same dirty generation does not change
     /// that baseline; its later acknowledgement must leave Writing intact.
     pub fn begin_cached_write(&self, record: &FileRecord) -> anyhow::Result<bool> {
+        self.claim_write(record, record.cache_path.as_deref())
+    }
+
+    /// An explicit truncate to zero can install a fresh, empty cache without
+    /// downloading the old content. Other resizes must keep the inspected file.
+    pub fn begin_path_resize(
+        &self,
+        record: &FileRecord,
+        cache: &Path,
+        size: u64,
+    ) -> anyhow::Result<bool> {
+        if record.cache_path.as_deref() != Some(cache)
+            && !(size == 0 && record.cache_path.is_none())
+        {
+            return Ok(false);
+        }
+        self.claim_write(record, Some(cache))
+    }
+
+    fn claim_write(&self, record: &FileRecord, cache: Option<&Path>) -> anyhow::Result<bool> {
         Ok(self.connect()?.execute(
-            "UPDATE files SET state = ?8
+            "UPDATE files SET state = CASE WHEN state='incomplete' THEN state ELSE ?8 END, cache_path = ?9
              WHERE remote_id = ?1 AND cache_path IS ?2 AND cloud_remote_id IS ?3
                AND etag = ?4 AND (state = ?5 OR (?5 = 'dirty' AND state = 'uploading'))
-               AND size = ?6 AND modified_unix = ?7",
+               AND size = ?6 AND modified_unix = ?7 AND path = ?10 AND is_dir = 0",
             params![
                 record.metadata.remote_id,
                 record
@@ -33,16 +148,104 @@ impl Database {
                     "local_only"
                 } else {
                     "writing"
-                }
+                },
+                cache.map(|path| path.to_string_lossy()),
+                record.metadata.path,
             ],
         )? == 1)
+    }
+
+    /// Restore the inspected generation only when set_len failed without
+    /// changing its bytes. Respect pin/release decisions made during the claim.
+    pub fn cancel_path_resize(&self, record: &FileRecord, cache: &Path) -> anyhow::Result<()> {
+        let changed = self.connect()?.execute(
+            "UPDATE files SET cache_path = ?1,
+                state = CASE
+                    WHEN ?2 IN ('cached', 'pinned', 'online_only', 'hydrating') THEN
+                        CASE WHEN pin_explicit = 1 OR pin_origin_remote_id IS NOT NULL
+                             THEN CASE WHEN ?1 IS NULL THEN 'hydrating' ELSE 'pinned' END
+                             WHEN ?1 IS NULL THEN 'online_only' ELSE 'cached' END
+                    ELSE ?2 END
+             WHERE remote_id = ?3 AND path = ?4 AND cache_path = ?5 AND state = ?6
+               AND cloud_remote_id IS ?7 AND etag = ?8 AND size = ?9 AND modified_unix = ?10",
+            params![
+                record
+                    .cache_path
+                    .as_ref()
+                    .map(|path| path.to_string_lossy()),
+                record.state.as_str(),
+                record.metadata.remote_id,
+                record.metadata.path,
+                cache.to_string_lossy(),
+                if record.state == FileState::Incomplete {
+                    "incomplete"
+                } else if self.excludes_upload(record) {
+                    "local_only"
+                } else {
+                    "writing"
+                },
+                record.cloud_remote_id,
+                record.metadata.etag,
+                record.metadata.size as i64,
+                record.metadata.modified_unix,
+            ],
+        )?;
+        anyhow::ensure!(changed == 1, "truncate target changed before rollback");
+        Ok(())
+    }
+
+    /// Publish only the claim made before set_len. Never expose the modified
+    /// bytes as clean, even between transactions or after an interrupted sync.
+    pub fn finish_path_resize(
+        &self,
+        record: &FileRecord,
+        cache: &Path,
+        size: u64,
+        writer_open: bool,
+    ) -> anyhow::Result<()> {
+        let excluded = self.excludes_upload(record);
+        let state = if record.state == FileState::Incomplete && size != 0 {
+            FileState::Incomplete
+        } else if excluded {
+            FileState::LocalOnly
+        } else if writer_open {
+            FileState::Writing
+        } else {
+            FileState::Dirty
+        };
+        let changed = self.connect()?.execute(
+            "UPDATE files SET state = ?1, size = ?2, modified_unix = ?3, cache_accessed_unix = ?3
+             WHERE remote_id = ?4 AND path = ?5 AND cache_path = ?6 AND state = ?7
+               AND cloud_remote_id IS ?8 AND etag = ?9 AND size = ?10 AND modified_unix = ?11",
+            params![
+                state.as_str(),
+                i64::try_from(size)?,
+                now_unix(),
+                record.metadata.remote_id,
+                record.metadata.path,
+                cache.to_string_lossy(),
+                if record.state == FileState::Incomplete {
+                    "incomplete"
+                } else if excluded {
+                    "local_only"
+                } else {
+                    "writing"
+                },
+                record.cloud_remote_id,
+                record.metadata.etag,
+                record.metadata.size as i64,
+                record.metadata.modified_unix,
+            ],
+        )?;
+        anyhow::ensure!(changed == 1, "truncate target changed before publication");
+        Ok(())
     }
 
     /// Claim a truncating open before touching cache bytes. Publish its zero
     /// size as Writing, never as an uploadable handle-less generation.
     pub fn begin_truncated_write(&self, record: &FileRecord, cache: &Path) -> anyhow::Result<bool> {
         Ok(self.connect()?.execute(
-            "UPDATE files SET state = ?1, size = 0,
+            "UPDATE files SET state = CASE WHEN state='incomplete' THEN state ELSE ?1 END, size = CASE WHEN state='incomplete' THEN size ELSE 0 END,
             cache_path = ?2, cache_accessed_unix = ?3, modified_unix = ?3
             WHERE remote_id = ?4 AND state = ?5 AND cache_path IS ?6
                 AND cloud_remote_id IS ?7 AND etag = ?8 AND size = ?9 AND modified_unix = ?10",
@@ -217,6 +420,77 @@ impl Database {
         self.get_by_remote_id(&record.metadata.remote_id)
     }
 
+    /// A path lookup alone never proves ownership. Persist the digest of the
+    /// exact create request before sending, including during tombstone replay.
+    pub fn record_create_intent(
+        &self,
+        local_id: &str,
+        path: &str,
+        cache: &Path,
+        sha256: &str,
+        deleting: bool,
+    ) -> anyhow::Result<()> {
+        let sql = if deleting {
+            "UPDATE pending_deletes SET upload_create_sha256=?4
+             WHERE local_id=?1 AND upload_path=?2 AND upload_cache_path=?3 AND upload_target_id IS NULL"
+        } else {
+            "UPDATE files SET upload_create_sha256=?4
+             WHERE remote_id=?1 AND upload_path=?2 AND upload_cache_path=?3 AND upload_target_id IS NULL
+             AND state IN ('uploading','conflict') AND cache_path=?3"
+        };
+        anyhow::ensure!(
+            self.connect()?.execute(
+                sql,
+                params![local_id, path, cache.to_string_lossy(), sha256]
+            )? == 1,
+            "create claim changed before sending"
+        );
+        Ok(())
+    }
+
+    // An unlink can transfer the in-flight intent to a tombstone.
+    pub fn reject_create_intent(
+        &self,
+        local_id: &str,
+        path: &str,
+        cache: &Path,
+        sha256: &str,
+    ) -> anyhow::Result<()> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let cache = cache.to_string_lossy();
+        let values = params![local_id, path, cache, sha256];
+        tx.execute("UPDATE files SET upload_create_sha256=NULL
+             WHERE remote_id=?1 AND upload_path=?2 AND upload_cache_path=?3 AND upload_create_sha256=?4",values)?;
+        tx.execute("UPDATE pending_deletes SET upload_create_sha256=NULL
+             WHERE local_id=?1 AND upload_path=?2 AND upload_cache_path=?3 AND upload_create_sha256=?4",values)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn has_create_intent(
+        &self,
+        local_id: &str,
+        path: &str,
+        cache: &Path,
+        sha256: &str,
+        deleting: bool,
+    ) -> anyhow::Result<bool> {
+        let sql = if deleting {
+            "SELECT EXISTS(SELECT 1 FROM pending_deletes WHERE local_id=?1 AND upload_path=?2
+             AND upload_cache_path=?3 AND upload_create_sha256=?4 AND upload_target_id IS NULL)"
+        } else {
+            "SELECT EXISTS(SELECT 1 FROM files WHERE remote_id=?1 AND upload_path=?2
+             AND upload_cache_path=?3 AND upload_create_sha256=?4 AND upload_target_id IS NULL
+             AND state IN ('uploading','conflict') AND cache_path=?3)"
+        };
+        Ok(self.connect()?.query_row(
+            sql,
+            params![local_id, path, cache.to_string_lossy(), sha256],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Claim only the snapshot inspected by the worker. Network preflight can
     /// overlap a rename/replacement or a reopen on the FUSE thread.
     pub fn begin_upload(&self, record: &FileRecord) -> anyhow::Result<bool> {
@@ -225,8 +499,15 @@ impl Database {
         {
             return Ok(false);
         }
+        if let Some(cache) = &record.cache_path
+            && Self::write_failure_pending(cache)?
+        {
+            return Ok(false);
+        }
         let changed = self.connect()?.execute(
             "UPDATE files SET state = 'uploading', upload_path = path,
+                upload_create_sha256 = CASE WHEN upload_path = path AND upload_cache_path IS cache_path
+                    AND upload_target_id IS NULL AND cloud_remote_id IS NULL THEN upload_create_sha256 END,
                 upload_target_id = cloud_remote_id, upload_cache_path = cache_path
              WHERE remote_id = ?1 AND path = ?2 AND cache_path IS ?3
                AND state = ?4 AND size = ?5 AND modified_unix = ?6
@@ -256,7 +537,7 @@ impl Database {
     pub fn mark_dirty_with_size(&self, remote_id: &str, size: u64) -> anyhow::Result<()> {
         let conn = self.connect()?;
         let changed = conn.execute(
-            "UPDATE files SET state = CASE WHEN state = 'local_only' THEN state ELSE ?1 END, size = ?2, modified_unix = ?3 WHERE remote_id = ?4",
+            "UPDATE files SET state = CASE WHEN state IN ('local_only','incomplete') THEN state ELSE ?1 END, size = ?2, modified_unix = ?3 WHERE remote_id = ?4",
             params![
                 FileState::Dirty.as_str(),
                 i64::try_from(size).unwrap_or(i64::MAX),

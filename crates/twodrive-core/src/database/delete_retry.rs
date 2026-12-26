@@ -64,6 +64,39 @@ impl Database {
 mod tests {
     use super::*;
     #[test]
+    fn single_tombstone_queries_preserve_full_projection_and_legacy_identity() {
+        let root = tempfile::tempdir().unwrap();
+        let db = Database::new(root.path().join("db"));
+        db.init().unwrap();
+        let conn = db.connect().unwrap();
+        conn.execute_batch("INSERT INTO pending_deletes(remote_id,path,cache_path,queued_unix,
+            local_id,cloud_remote_id,upload_path,upload_target_id,upload_cache_path,uploaded_path,
+            attempt_count,next_retry_unix,last_status,failure_kind)
+            VALUES ('Q1','/queued','cache',1,'L','R','/sending','R','source','/ack',2,9999999999,403,'permission');
+            INSERT INTO pending_deletes(remote_id,path,queued_unix)
+            VALUES ('legacy','/legacy',2), ('local-upload-x','/new',3);
+            INSERT INTO pending_deletes(remote_id,path,local_id,queued_unix)
+            VALUES ('Q2','/later','L',4);").unwrap();
+        let all = db.pending_deletes().unwrap();
+        assert_eq!(all.len(), 4);
+        assert_eq!(all[1].cloud_remote_id.as_deref(), Some("legacy"));
+        assert_eq!(all[2].cloud_remote_id, None);
+        for entry in &all {
+            assert_eq!(
+                db.pending_delete_by_id(&entry.remote_id).unwrap().as_ref(),
+                Some(entry)
+            );
+        }
+        assert_eq!(
+            db.pending_delete_for_local_id("L").unwrap().as_ref(),
+            Some(&all[0])
+        );
+        assert!(db.pending_delete_by_id("L").unwrap().is_none());
+        assert!(db.pending_delete_by_id("R").unwrap().is_none());
+        assert!(db.pending_delete_for_local_id("legacy").unwrap().is_none());
+    }
+
+    #[test]
     fn old_delete_rows_gain_due_defaults_without_changing_cloud_identity() {
         let root = std::env::temp_dir().join(format!(
             "td-old-delete-retry-{}-{}",

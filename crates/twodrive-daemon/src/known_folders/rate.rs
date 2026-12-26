@@ -264,6 +264,7 @@ mod tests {
                 size: generation,
                 modified_unix: 1,
                 modified_nanos: generation as u32,
+                change_stamp: None,
             },
         }
     }

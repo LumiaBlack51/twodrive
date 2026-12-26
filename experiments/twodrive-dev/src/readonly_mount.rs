@@ -276,28 +276,43 @@ impl RemoteFs {
             }
         }
     }
-    fn entry(&self, path: &str) -> FsResult<MetadataEntry> {
-        self.check().map_err(|_| FsError::GeneralFailure)?;
-        let entry = self
-            .0
-            .backend
-            .get_metadata_by_path(path)
-            .map_err(|_| FsError::GeneralFailure)?;
-        if let Ok(mut cache) = self.0.cache.lock() {
-            cache.retain(|item| {
-                item.meta.path != path
-                    || entry
-                        .as_ref()
-                        .is_some_and(|current| same(&item.meta, current))
-            });
-        }
-        let entry = entry.ok_or(FsError::NotFound)?;
-        if let Some(writer) = &self.0.writer {
+    fn observation_generation(&self) -> FsResult<u64> {
+        self.0.writer.as_ref().map_or(Ok(0), |writer| {
             writer
-                .observe(&entry)
+                .observation_generation()
+                .map_err(|_| FsError::GeneralFailure)
+        })
+    }
+    fn entry(&self, path: &str) -> FsResult<MetadataEntry> {
+        // Never hold a writer lock over provider I/O. If a confirmed change
+        // overtook this lookup, discard its metadata and retry once.
+        for _ in 0..2 {
+            self.check().map_err(|_| FsError::GeneralFailure)?;
+            let generation = self.observation_generation()?;
+            let entry = self
+                .0
+                .backend
+                .get_metadata_by_path(path)
                 .map_err(|_| FsError::GeneralFailure)?;
+            if let Ok(mut cache) = self.0.cache.lock() {
+                cache.retain(|item| {
+                    item.meta.path != path
+                        || entry
+                            .as_ref()
+                            .is_some_and(|current| same(&item.meta, current))
+                });
+            }
+            let entry = entry.ok_or(FsError::NotFound)?;
+            if let Some(writer) = &self.0.writer
+                && !writer
+                    .observe_many([&entry], |current| current == generation)
+                    .map_err(|_| FsError::GeneralFailure)?
+            {
+                continue;
+            }
+            return Ok(entry);
         }
-        Ok(entry)
+        Err(FsError::GeneralFailure)
     }
     fn metadata_entry(&self, path: &str) -> FsResult<MetadataEntry> {
         self.check().map_err(|_| FsError::GeneralFailure)?;
@@ -492,16 +507,34 @@ impl RemoteFs {
             .lock()
             .map_err(|_| FsError::GeneralFailure)?
             .generation;
-        let mut result = self
-            .check()
-            .map_err(|_| FsError::GeneralFailure)
-            .and_then(|_| {
-                self.0
-                    .backend
-                    .list_directory_checked(path, &mut || self.check())
-                    .map_err(|_| FsError::GeneralFailure)
-            })
-            .and_then(|entries| Self::validated_entries(path, entries));
+        let mut result = self.observation_generation().and_then(|observed| {
+            self.check().map_err(|_| FsError::GeneralFailure)?;
+            let entries = self
+                .0
+                .backend
+                .list_directory_checked(path, &mut || self.check())
+                .map_err(|_| FsError::GeneralFailure)?;
+            let entries = Self::validated_entries(path, entries)?;
+            // A mutation updates versions before the display cache is
+            // invalidated. Check both generations under the writer lock,
+            // then release the display lock before synchronous version I/O.
+            if let Some(writer) = &self.0.writer
+                && !writer
+                    .observe_many(entries.values(), |current| {
+                        current == observed
+                            && !self.0.stop.load(Ordering::Relaxed)
+                            && self
+                                .0
+                                .directories
+                                .lock()
+                                .is_ok_and(|cache| cache.generation == generation)
+                    })
+                    .map_err(|_| FsError::GeneralFailure)?
+            {
+                return Err(FsError::GeneralFailure);
+            }
+            Ok(entries)
+        });
         let mut cache = self
             .0
             .directories
@@ -512,26 +545,17 @@ impl RemoteFs {
             // Never republish its pre-mutation snapshot, including on failure.
             result = Err(FsError::GeneralFailure);
         }
-        if let Some(entries) = result.as_ref().ok().cloned() {
-            let observed = self.0.writer.as_ref().map_or(Ok(()), |writer| {
-                // First observed version remains conservative; every mutation
-                // compares it to live metadata before changing the remote.
-                writer.observe_many(&entries.values().cloned().collect::<Vec<_>>())
-            });
-            if observed.is_ok() {
-                if let Ok(mut contents) = self.0.cache.lock() {
-                    contents.retain(|item| {
-                        let parent = item.meta.path.rsplit_once('/').map(|(p, _)| p);
-                        parent != Some(path.trim_end_matches('/'))
-                            || entries
-                                .get(&item.meta.path)
-                                .is_some_and(|entry| same(&item.meta, entry))
-                    });
-                }
-                Self::remember(&mut cache, path.into(), entries);
-            } else {
-                result = Err(FsError::GeneralFailure);
+        if let Ok(entries) = &result {
+            if let Ok(mut contents) = self.0.cache.lock() {
+                contents.retain(|item| {
+                    let parent = item.meta.path.rsplit_once('/').map(|(p, _)| p);
+                    parent != Some(path.trim_end_matches('/'))
+                        || entries
+                            .get(&item.meta.path)
+                            .is_some_and(|entry| same(&item.meta, entry))
+                });
             }
+            Self::remember(&mut cache, path.into(), entries.clone());
         }
         // A failed refresh never replaces the last complete snapshot with [];
         // a genuinely successful empty listing still replaces it normally.
@@ -1022,7 +1046,7 @@ impl Bridge {
             let entries = RemoteFs::validated_entries("/", entries)
                 .map_err(|_| anyhow::anyhow!("invalid initial directory listing"))?;
             if let Some(writer) = &writer {
-                writer.observe_many(&entries.values().cloned().collect::<Vec<_>>())?;
+                writer.observe_many(entries.values(), |_| true)?;
             }
             RemoteFs::remember(&mut directories, "/".into(), entries);
             directories.samples.front_mut().unwrap().checked = checked;
