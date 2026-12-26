@@ -295,3 +295,205 @@ fn replacement_invalidates_a_deferred_read_before_its_first_download() {
     let new_path = read(db.download_generation(id).unwrap()).unwrap();
     assert_eq!(fs::read(new_path).unwrap(), b"UNIQUE-S");
 }
+
+fn cached_office_file(
+    case: &str,
+    name: &str,
+) -> (TestFs, MetadataEntry, mpsc::Receiver<UploadCommand>) {
+    let mut test = TestFs::new(case);
+    let fuse = &mut test.fs;
+    let remote = Arc::clone(&fuse.backend);
+    let path = format!("/{name}");
+    let original = remote.upload(&path, b"original".to_vec()).unwrap();
+    fuse.db.upsert_metadata(&original).unwrap();
+    fuse.refresh_child_records("/");
+    let old = fuse.db.get_by_path(&path).unwrap().unwrap();
+    fuse.ensure_cached(&old).unwrap();
+
+    // Capture notifications so each test can run recovery at exact boundaries.
+    let (hold, queued) = mpsc::channel();
+    fuse.upload_pool = crate::upload_queue::UploadPool {
+        sender: UploadQueue {
+            sender: hold,
+            pending: Default::default(),
+        },
+        workers: Vec::new(),
+        _backend: Default::default(),
+    };
+    (test, original, queued)
+}
+
+fn stage_office_save(
+    fuse: &mut TwoDriveFs<MockBackend>,
+    name: &str,
+    temp: &str,
+    backup: &str,
+) -> usize {
+    let remote = Arc::clone(&fuse.backend);
+    if name.ends_with(".pptx") {
+        let (ino, fh, _) = fuse
+            .create_upload(ROOT_INO, OsStr::new(temp), libc::O_CREAT)
+            .unwrap();
+        fuse.queue_upload_handle(fh).unwrap();
+        fuse.write_handles.remove(&fh);
+        let empty = fuse.db.get_by_path(&format!("/{temp}")).unwrap().unwrap();
+        fuse.delete_record(ino, &empty).unwrap();
+        recover_pending_deletes(&fuse.db, remote.as_ref()).unwrap();
+    }
+    let (_, fh, _) = fuse
+        .create_upload(ROOT_INO, OsStr::new(temp), libc::O_CREAT)
+        .unwrap();
+    fuse.change_handle_bytes(fh, 0, Some(b"local save"))
+        .unwrap();
+    fuse.queue_upload_handle(fh).unwrap();
+    fuse.write_handles.remove(&fh);
+    let early_uploads = recover_dirty_uploads(&fuse.db, remote.as_ref()).unwrap();
+    for (from, to) in [(name, backup), (temp, name)] {
+        fuse.rename_record(ROOT_INO, OsStr::new(from), ROOT_INO, OsStr::new(to))
+            .unwrap();
+    }
+    early_uploads
+}
+
+fn unlink_backup(fuse: &mut TwoDriveFs<MockBackend>, backup: &str) {
+    let row = fuse.db.get_by_path(&format!("/{backup}")).unwrap().unwrap();
+    let ino = fuse.inodes.ino_for_path(&row.metadata.path).unwrap();
+    fuse.delete_record(ino, &row).unwrap();
+}
+
+fn small_office_save(name: &str, temp: &str, backup: &str, concurrent_edit: bool) {
+    let (mut test, original, _queued) =
+        cached_office_file(&format!("rotation-{name}-{concurrent_edit}"), name);
+    let fuse = &mut test.fs;
+    let remote = Arc::clone(&fuse.backend);
+    let path = original.path.clone();
+    let old = fuse.db.get_by_path(&path).unwrap().unwrap();
+    let early_uploads = stage_office_save(fuse, name, temp, backup);
+    let db = Database::new(fuse.db.path());
+    recover_interrupted_writes(&db).unwrap();
+    let moves = recover_pending_metadata_operations(&db, remote.as_ref()).unwrap();
+    let after_moves = remote.get_metadata_by_path(&path).unwrap();
+    let uploads = recover_dirty_uploads(&db, remote.as_ref()).unwrap();
+    unlink_backup(fuse, backup);
+
+    // Drain deletes first, before the final upload. A rotation must not
+    // remove the original or expose the saved bytes under another cloud ID.
+    let db = Database::new(db.path());
+    recover_interrupted_writes(&db).unwrap();
+    let saved = db.get_by_path(&path).unwrap().unwrap();
+    let saved_bytes = fs::read(saved.cache_path.as_ref().unwrap()).unwrap();
+    let deletes = recover_pending_deletes(&db, remote.as_ref()).unwrap();
+    let after_deletes = remote.get_metadata_by_path(&path).unwrap();
+    if concurrent_edit {
+        remote.upload(&path, b"other edit".to_vec()).unwrap();
+    }
+
+    // A completed small save should upload without a timer tick.
+    let final_uploads = recover_dirty_uploads(&db, remote.as_ref()).unwrap();
+    let current = remote.get_metadata_by_path(&path).unwrap().unwrap();
+    assert_eq!(current.remote_id, original.remote_id);
+    assert_ne!(current.etag, original.etag);
+    for visible in [after_moves, after_deletes] {
+        let entry = visible.expect("original path disappeared during the save");
+        assert_eq!(entry.remote_id, original.remote_id);
+        assert_eq!(entry.etag, original.etag);
+    }
+    assert_eq!((early_uploads, moves, uploads, deletes), (0, 0, 0, 0));
+    assert_eq!(final_uploads, 1);
+    assert_eq!(saved.metadata.remote_id, old.metadata.remote_id);
+    assert_eq!(saved.cloud_remote_id.as_ref(), Some(&original.remote_id));
+    assert_eq!(saved.metadata.etag, original.etag);
+    assert_eq!(saved.state, FileState::Dirty);
+    assert_eq!(saved_bytes, b"local save");
+    if concurrent_edit {
+        assert_eq!(remote.download(&original.remote_id).unwrap(), b"other edit");
+        let conflict = remote
+            .list_all()
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.name.contains("TwoDrive conflict"))
+            .unwrap();
+        assert_eq!(remote.download(&conflict.remote_id).unwrap(), b"local save");
+    } else {
+        assert_eq!(remote.download(&original.remote_id).unwrap(), b"local save");
+        assert_eq!(
+            db.get_by_path(&path).unwrap().unwrap().state,
+            FileState::Cached
+        );
+    }
+    assert_eq!(recover_dirty_uploads(&db, remote.as_ref()).unwrap(), 0);
+    assert!(db.pending_metadata_operations().unwrap().is_empty());
+    assert!(db.pending_deletes().unwrap().is_empty());
+}
+
+#[test]
+fn small_office_word_rotation_preserves_identity() {
+    small_office_save("sample.docx", "~WRD0000.tmp", "~WRL0001.tmp", false);
+}
+
+#[test]
+fn small_office_excel_rotation_preserves_identity() {
+    small_office_save("sample.xlsx", "FC20A003", "B0953AC2.tmp", false);
+}
+
+#[test]
+fn small_office_powerpoint_rotation_preserves_identity() {
+    small_office_save("sample.pptx", "pptde4.tmp", "F883AF14.tmp", false);
+}
+
+#[test]
+fn small_office_rotation_preserves_a_concurrent_cloud_edit() {
+    small_office_save("sample.xlsx", "FC20A003", "B0953AC2.tmp", true);
+}
+
+#[test]
+fn small_office_kept_excel_backup_syncs_both_files_after_restart() {
+    let (mut test, original, _queued) = cached_office_file("keep-excel-backup", "sample.xlsx");
+    let fuse = &mut test.fs;
+    assert_eq!(
+        stage_office_save(fuse, "sample.xlsx", "FC20A003", "B0953AC2.tmp"),
+        0
+    );
+    let remote = fuse.backend.as_ref();
+    let db = Database::new(fuse.db.path());
+    recover_interrupted_writes(&db).unwrap();
+    assert_eq!(recover_pending_metadata_operations(&db, remote).unwrap(), 0);
+    assert_eq!(recover_dirty_uploads(&db, remote).unwrap(), 0);
+    assert_eq!(db.take_due_closed_uploads(i64::MAX).unwrap().len(), 2);
+    assert_eq!(recover_pending_metadata_operations(&db, remote).unwrap(), 1);
+    assert_eq!(recover_dirty_uploads(&db, remote).unwrap(), 1);
+    let backup = remote
+        .get_metadata_by_path("/B0953AC2.tmp")
+        .unwrap()
+        .unwrap();
+    let saved = remote
+        .get_metadata_by_path(&original.path)
+        .unwrap()
+        .unwrap();
+    assert_eq!(backup.remote_id, original.remote_id);
+    assert_ne!(saved.remote_id, original.remote_id);
+    assert_eq!(remote.download(&backup.remote_id).unwrap(), b"original");
+    assert_eq!(remote.download(&saved.remote_id).unwrap(), b"local save");
+    assert!(db.pending_metadata_operations().unwrap().is_empty());
+    assert!(db.pending_deletes().unwrap().is_empty());
+}
+
+#[test]
+fn small_office_unpaired_excel_backup_unlink_deletes_original() {
+    let (mut test, original, _queued) = cached_office_file("delete-excel-backup", "sample.xlsx");
+    let fuse = &mut test.fs;
+    let backup = "B0953AC2.tmp";
+    fuse.rename_record(
+        ROOT_INO,
+        OsStr::new("sample.xlsx"),
+        ROOT_INO,
+        OsStr::new(backup),
+    )
+    .unwrap();
+    unlink_backup(fuse, backup);
+    let remote = fuse.backend.as_ref();
+    assert_eq!(recover_pending_deletes(&fuse.db, remote).unwrap(), 1);
+    assert!(remote.get_metadata(&original.remote_id).unwrap().is_none());
+    assert!(fuse.db.pending_metadata_operations().unwrap().is_empty());
+    assert!(fuse.db.pending_deletes().unwrap().is_empty());
+}

@@ -1,4 +1,5 @@
 use super::Database;
+use super::periodic::OfficeTemp;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -187,41 +188,65 @@ impl Database {
         let name = cloud_name(&new_path);
         let now = now_unix();
         let same_directory = record.metadata.parent_path == parent_cloud_path(&new_path);
-        let original_pptx = old_path.to_ascii_lowercase().ends_with(".pptx");
-        let backup = same_directory
-            && original_pptx
-            && record.metadata.size >= 10 * 1024 * 1024
+        let mut deadline =
+            super::periodic::office_upload_after(&new_path, record.metadata.size, now);
+        let can_rotate =
+            same_directory && !record.metadata.is_dir && !self.excludes_file_name(&name);
+        let backup = can_rotate
+            && deadline.is_some()
             && record.cache_path.is_some()
-            && super::periodic::powerpoint_backup(&name)
-            && !self.excludes_file_name(&name);
-        let deadline = super::periodic::office_upload_after(&new_path, record.metadata.size, now);
+            && OfficeTemp::parse(&name).is_some_and(|temp| temp.backup_for(&record.metadata.name));
+
+        // Pair only a fresh, unclaimed local save with one unambiguous backup.
+        // Both rows remember their partner and expire together. Moving either
+        // one again invalidates the pair, even if it later returns to this path.
+        let mut partner = None;
+        if can_rotate
+            && OfficeTemp::parse(&record.metadata.name).is_some_and(|temp| temp.save_for(&name))
+        {
+            let pair: Option<(String, i64)> = tx
+                .query_row(
+                    "UPDATE files SET office_replacement_id=?1
+                 WHERE remote_id=(SELECT min(remote_id) FROM files
+                    WHERE parent_path=?2 AND office_backup_from=?3 AND upload_after>?4
+                    HAVING count(*)=1)
+                 AND office_replacement_id IS NULL
+                 AND EXISTS (SELECT 1 FROM files s WHERE s.remote_id=?1 AND s.path=?5
+                    AND s.upload_after>?4 AND s.state='dirty' AND s.cache_path IS NOT NULL
+                    AND s.cloud_remote_id IS NULL AND s.upload_path IS NULL
+                    AND NOT EXISTS (SELECT 1 FROM pending_metadata_operations WHERE local_id=?1))
+                 RETURNING remote_id, upload_after",
+                    params![
+                        local_id,
+                        record.metadata.parent_path,
+                        new_path,
+                        now,
+                        old_path
+                    ],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            if let Some((id, expires)) = pair {
+                partner = Some(id);
+                deadline = Some(expires);
+            }
+        }
         // A move that was already queued might be in flight. Only fold a fresh,
         // fully observed same-directory backup rotation into its original ID.
         tx.execute(
-            "UPDATE files SET office_backup_from=CASE WHEN ?7 AND NOT EXISTS
+            "UPDATE files SET office_backup_from=CASE WHEN ?7 AND path=?9 AND cache_path IS NOT NULL
+                AND (cloud_remote_id IS NULL OR etag<>'') AND NOT EXISTS
                 (SELECT 1 FROM pending_metadata_operations WHERE local_id=?4) THEN path END,
-                office_replacement_id=NULL, upload_retry_seconds=0, upload_after=?6, path = ?1, parent_path = ?2, name = ?3, pin_inheritance_blocked = 0, state = CASE WHEN state = 'incomplete' THEN state WHEN is_dir = 0 AND ?5 AND cache_path IS NOT NULL THEN 'local_only' WHEN state = 'local_only' THEN 'dirty' WHEN state = 'error' AND cloud_remote_id IS NULL AND cache_path IS NOT NULL THEN 'dirty' ELSE state END WHERE remote_id = ?4",
+                office_replacement_id=?8, upload_retry_seconds=0, upload_after=?6, path = ?1, parent_path = ?2, name = ?3, pin_inheritance_blocked = 0, state = CASE WHEN state = 'incomplete' THEN state WHEN is_dir = 0 AND ?5 AND cache_path IS NOT NULL THEN 'local_only' WHEN state = 'local_only' THEN 'dirty' WHEN state = 'error' AND cloud_remote_id IS NULL AND cache_path IS NOT NULL THEN 'dirty' ELSE state END WHERE remote_id = ?4",
             params![
                 new_path,
                 parent_cloud_path(&new_path),
                 cloud_name(&new_path),
                 local_id,
                 self.excludes_file_name(&cloud_name(&new_path)),
-                deadline, backup,
+                deadline, backup, partner, old_path,
             ],
         )?;
-        if same_directory
-            && deadline.is_some()
-            && new_path.to_ascii_lowercase().ends_with(".pptx")
-            && super::periodic::powerpoint_temp(&record.metadata.name)
-            && !self.excludes_file_name(&name)
-        {
-            tx.execute(
-                "UPDATE files SET office_replacement_id=?1 WHERE parent_path=?2 AND office_backup_from=?3
-                 AND upload_after>?4 AND office_replacement_id IS NULL",
-                params![local_id, record.metadata.parent_path, new_path, now],
-            )?;
-        }
         for descendant in descendants {
             let suffix = descendant
                 .metadata
@@ -312,6 +337,53 @@ impl Database {
             );
             return Ok(expected_target.clone());
         }
+        self.replace_file(expected_source, expected_target, new_path, false)?
+            .ok_or_else(|| anyhow::anyhow!("replacement target disappeared"))
+    }
+
+    /// Unlink completes Office's three-operation save. Keep the target's
+    /// identity and any in-flight claim just as for rename-over-target. Up
+    /// to this point the local backup still has its original bytes and inode.
+    pub fn finish_office_backup(
+        &self,
+        backup: &FileRecord,
+    ) -> anyhow::Result<Option<(String, FileRecord)>> {
+        if !matches!(
+            OfficeTemp::parse(&backup.metadata.name),
+            Some(OfficeTemp::HexBackup | OfficeTemp::WordBackup)
+        ) {
+            return Ok(None);
+        }
+        let pair: Option<(String, String)> = self
+            .connect()?
+            .query_row(
+                "SELECT s.remote_id, b.office_backup_from FROM files b
+                 JOIN files s ON s.remote_id=b.office_replacement_id AND s.office_replacement_id=b.remote_id
+                 WHERE b.remote_id=?1 AND b.path=?2 AND b.upload_after>?3 AND b.office_backup_from=s.path",
+                params![backup.metadata.remote_id, backup.metadata.path, now_unix()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((source, original)) = pair else {
+            return Ok(None);
+        };
+        let Some(saved) = self.get_by_remote_id(&source)? else {
+            return Ok(None);
+        };
+        let result = self.replace_file(&saved, backup, &original, true)?;
+        Ok(result.map(|record| (source, record)))
+    }
+
+    fn replace_file(
+        &self,
+        expected_source: &FileRecord,
+        expected_target: &FileRecord,
+        new_path: &str,
+        rotation: bool,
+    ) -> anyhow::Result<Option<FileRecord>> {
+        let source_local_id = &expected_source.metadata.remote_id;
+        let target_local_id = &expected_target.metadata.remote_id;
+        let new_path = normalize_cloud_path(new_path);
         let cache = expected_source
             .cache_path
             .as_ref()
@@ -328,62 +400,20 @@ impl Database {
             )?
             .sync_all()?;
         }
-        self.replace_file(
-            source_local_id,
-            target_local_id,
-            new_path,
-            Some((expected_source, expected_target, &guard)),
-        )?
-        .ok_or_else(|| anyhow::anyhow!("replacement target disappeared"))
-    }
-
-    /// Unlink completes PowerPoint's three-operation save. Keep the target's
-    /// identity and any in-flight claim just as for rename-over-target. Up
-    /// to this point the local backup still has its original bytes and inode.
-    pub fn finish_office_backup(
-        &self,
-        backup: &FileRecord,
-    ) -> anyhow::Result<Option<(String, FileRecord)>> {
-        if !super::periodic::powerpoint_backup(&backup.metadata.name) {
-            return Ok(None);
-        }
-        let pair: Option<(String, String)> = self
-            .connect()?
-            .query_row(
-                "SELECT office_replacement_id, office_backup_from FROM files WHERE remote_id=?1
-             AND path=?2 AND upload_after>?3 AND office_replacement_id IS NOT NULL",
-                params![backup.metadata.remote_id, backup.metadata.path, now_unix()],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        let Some((source, original)) = pair else {
-            return Ok(None);
-        };
-        let result = self.replace_file(&source, &backup.metadata.remote_id, &original, None)?;
-        Ok(result.map(|record| (source, record)))
-    }
-
-    fn replace_file(
-        &self,
-        source_local_id: &str,
-        target_local_id: &str,
-        new_path: &str,
-        replacement: Option<(&FileRecord, &FileRecord, &File)>,
-    ) -> anyhow::Result<Option<FileRecord>> {
-        let new_path = normalize_cloud_path(new_path);
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let rotation = replacement.is_none();
         if rotation {
             let eligible: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM files b JOIN files s ON s.remote_id=b.office_replacement_id
                  WHERE b.remote_id=?1 AND s.remote_id=?2 AND b.office_backup_from=?3
-                 AND b.upload_after>?4 AND s.path=?3 AND s.cloud_remote_id IS NULL
+                 AND b.upload_after>?4 AND b.path=?5 AND s.path=?3 AND s.cloud_remote_id IS NULL
+                 AND (b.cloud_remote_id IS NULL OR b.etag<>'')
+                 AND s.office_replacement_id=b.remote_id AND s.upload_after=b.upload_after
                  AND s.upload_path IS NULL AND s.state='dirty' AND s.cache_path IS NOT NULL
                  AND b.state IN ('cached','pinned','dirty','uploading') AND b.cache_path IS NOT NULL
                  AND (b.upload_path IS NULL OR b.upload_path=?3)
                  AND NOT EXISTS(SELECT 1 FROM pending_metadata_operations WHERE local_id=s.remote_id))",
-                params![target_local_id, source_local_id, new_path, now_unix()], |r| r.get(0))?;
+                params![target_local_id, source_local_id, new_path, now_unix(), expected_target.metadata.path], |r| r.get(0))?;
             if !eligible {
                 return Ok(None);
             }
@@ -425,10 +455,10 @@ impl Database {
         if source_local_id == target_local_id {
             return Ok(Some(target));
         }
-        if let Some((expected_source, expected_target, guard)) = replacement {
+        {
             anyhow::ensure!(
                 same_replacement_version(expected_source, &source)
-                    && same_replacement_version(expected_target, &target),
+                    && (rotation || same_replacement_version(expected_target, &target)),
                 "replacement changed while preparing its content"
             );
             let cache = source
