@@ -1247,6 +1247,143 @@ fn failed_metadata_write_does_not_block_another_clone() {
 }
 
 #[cfg(unix)]
+fn office_candidates(document: &str, temp: &str, backup: &str, size: u64) -> TestDatabase {
+    let test = TestDatabase::new("office-pair");
+    let db = &test.db;
+    let old = test.root.join("old");
+    fs::File::create(&old).unwrap().set_len(size).unwrap();
+    db.upsert_metadata(&MetadataEntry::new_file(
+        "original", document, size, 1, "v2",
+    ))
+    .unwrap();
+    db.mark_cached("original", &old).unwrap();
+
+    let new = test.root.join("new");
+    fs::File::create(&new).unwrap().set_len(size).unwrap();
+    db.create_local_file("save", temp, &new).unwrap();
+    db.mark_closed_write("save", temp, size).unwrap();
+    db.move_subtree_and_queue("original", backup).unwrap();
+    // Hold existing timers through the serialized disk-sync stress fixture.
+    Connection::open(db.path())
+        .unwrap()
+        .execute(
+            "UPDATE files SET upload_after=?1 WHERE upload_after IS NOT NULL",
+            [i64::MAX],
+        )
+        .unwrap();
+    test
+}
+
+#[cfg(unix)]
+#[test]
+fn office_rotation_rejects_unrelated_or_stale_renames() {
+    for (document, temp, backup) in [
+        ("/a.docx", "/~WRD0000.tmp", "/abcd1234.tmp"),
+        ("/a.xlsx", "/ppt1.tmp", "/abcd1234.tmp"),
+        ("/a.pptx", "/12345678", "/abcd1234.tmp"),
+        ("/a.docx", "/~WRD0000.tmp", "/~WRL001.tmp"),
+        ("/a.xlsx", "/1234567G", "/abcd1234.tmp"),
+        ("/a.xlsx", "/other/12345678", "/abcd1234.tmp"),
+        ("/a.txt", "/12345678", "/abcd1234.tmp"),
+    ] {
+        let test = office_candidates(document, temp, backup, 5);
+        let db = &test.db;
+        db.move_subtree_and_queue("save", document).unwrap();
+        let old = db.get_by_path(backup).unwrap().unwrap();
+        assert!(db.finish_office_backup(&old).unwrap().is_none());
+        assert!(!db.upload_settling("save").unwrap());
+        assert_eq!(
+            db.get_by_path(document).unwrap().unwrap().cloud_remote_id,
+            None
+        );
+        assert!(db.pending_metadata_operation("original").unwrap().is_some());
+    }
+
+    for change in ["expired", "claimed", "moved", "ambiguous"] {
+        let test = office_candidates("/a.xlsx", "/FC20A003", "/B0953AC2.tmp", 5);
+        let db = &test.db;
+        let old = db.get_by_remote_id("original").unwrap().unwrap();
+        match change {
+            "expired" => {
+                db.take_due_closed_uploads(i64::MAX).unwrap();
+            }
+            "claimed" => {
+                let conn = Connection::open(db.path()).unwrap();
+                conn.execute(
+                    "UPDATE files SET upload_after=NULL WHERE remote_id='save'",
+                    [],
+                )
+                .unwrap();
+                assert!(
+                    db.begin_upload(&db.get_by_remote_id("save").unwrap().unwrap())
+                        .unwrap()
+                );
+            }
+            "ambiguous" => {
+                let another = test.root.join("another");
+                fs::write(&another, b"more").unwrap();
+                db.create_local_file("second", "/a.xlsx", &another).unwrap();
+                db.mark_closed_write("second", "/a.xlsx", 4).unwrap();
+                db.move_subtree_and_queue("second", "/12345678.tmp")
+                    .unwrap();
+            }
+            "moved" => {
+                db.move_subtree_and_queue("save", "/a.xlsx").unwrap();
+                db.move_subtree_and_queue("save", "/unrelated").unwrap();
+            }
+            _ => unreachable!(),
+        }
+        db.move_subtree_and_queue("save", "/a.xlsx").unwrap();
+        assert!(db.finish_office_backup(&old).unwrap().is_none(), "{change}");
+        assert!(db.pending_metadata_operation("original").unwrap().is_some());
+        assert_eq!(
+            db.get_by_path("/a.xlsx")
+                .unwrap()
+                .unwrap()
+                .metadata
+                .remote_id,
+            "save"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn office_rotation_requires_a_complete_cache_before_retiring_the_original() {
+    for (document, temp, backup, size) in [
+        ("/a.DOCX", "/~wrd0000.TMP", "/~wrl0001.TMP", 5),
+        ("/a.pptx", "/ppt123.tmp", "/123a456b.tmp", 10 * 1024 * 1024),
+    ] {
+        let test = office_candidates(document, temp, backup, size);
+        let db = &test.db;
+        let old = db.get_by_remote_id("original").unwrap().unwrap();
+        assert!(db.upload_settling("save").unwrap());
+        db.move_subtree_and_queue("save", document).unwrap();
+        assert!(db.upload_settling("save").unwrap());
+        assert!(
+            !db.begin_upload(&db.get_by_remote_id("save").unwrap().unwrap())
+                .unwrap()
+        );
+        let cache = test.root.join("new");
+        fs::write(&cache, b"cut").unwrap();
+        assert!(db.finish_office_backup(&old).is_err());
+        assert!(db.pending_metadata_operation("original").unwrap().is_some());
+        assert_eq!(
+            db.get_by_path(document)
+                .unwrap()
+                .unwrap()
+                .metadata
+                .remote_id,
+            "save"
+        );
+        fs::File::create(&cache).unwrap().set_len(size).unwrap();
+        let (_, saved) = db.finish_office_backup(&old).unwrap().unwrap();
+        assert_eq!(saved.cloud_remote_id.as_deref(), Some("original"));
+        assert!(db.pending_metadata_operations().unwrap().is_empty());
+    }
+}
+
+#[cfg(unix)]
 #[test]
 fn new_bytes_on_the_same_open_office_handle_supersede_a_failed_checkpoint() {
     let test = TestDatabase::new("open-office-retry");

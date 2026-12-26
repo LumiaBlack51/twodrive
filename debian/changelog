@@ -1,3 +1,11 @@
+twodrive (0.2.37-1) unstable; urgency=high
+
+  * Preserve the original cloud ID and version check across matching
+    Word, Excel and PowerPoint backup saves, including small files.
+  * Verify the replacement cache before retiring the backup.
+
+ -- Bai Lujia <198035981+LumiaBlack51@users.noreply.github.com>  Sat, 26 Dec 2026 14:12:14 +0800
+
 twodrive (0.2.36-1) unstable; urgency=high
 
   * Keep truncated bytes local if publishing the new size fails.

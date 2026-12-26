@@ -3,38 +3,85 @@ use crate::{FileRecord, now_unix};
 use rusqlite::{OptionalExtension, params};
 use std::path::{Path, PathBuf};
 
-// PowerPoint briefly closes an empty pptXXXX.tmp, writes its package, and
-// rotates the old presentation through XXXXXXXX.tmp. A surviving temp is a
-// normal user file and must eventually upload under its own name.
+// Office closes the temporary file before rotating the old document through
+// a backup. A surviving file must eventually sync under its own name.
 pub(super) fn office_upload_after(path: &str, bytes: u64, now: i64) -> Option<i64> {
     if !cfg!(unix) {
         return None;
     }
     let name = Path::new(path).file_name()?.to_str()?;
-    let (_, ext) = name.rsplit_once('.')?;
-    let temp = powerpoint_backup(name) || powerpoint_temp(name);
     let large_package = bytes >= 10 * 1024 * 1024
-        && ["pptx", "pptm", "xlsx", "xlsm", "docx", "docm"]
-            .iter()
-            .any(|kind| ext.eq_ignore_ascii_case(kind));
-    (temp || large_package).then_some(now + 10)
+        && name.rsplit_once('.').is_some_and(|(_, ext)| {
+            ["pptx", "pptm", "xlsx", "xlsm", "docx", "docm"]
+                .iter()
+                .any(|kind| ext.eq_ignore_ascii_case(kind))
+        });
+    (OfficeTemp::parse(name).is_some() || large_package).then_some(now + 10)
 }
 
-pub(super) fn powerpoint_backup(name: &str) -> bool {
-    name.rsplit_once('.').is_some_and(|(stem, ext)| {
-        ext.eq_ignore_ascii_case("tmp")
-            && stem.len() == 8
-            && stem.bytes().all(|b| b.is_ascii_hexdigit())
-    })
+pub(super) enum OfficeTemp {
+    WordSave,
+    WordBackup,
+    ExcelSave,
+    PowerPointSave,
+    HexBackup,
 }
 
-pub(super) fn powerpoint_temp(name: &str) -> bool {
-    name.rsplit_once('.').is_some_and(|(stem, ext)| {
-        ext.eq_ignore_ascii_case("tmp")
-            && (4..=7).contains(&stem.len())
-            && stem.get(..3).is_some_and(|s| s.eq_ignore_ascii_case("ppt"))
-            && stem.as_bytes()[3..].iter().all(u8::is_ascii_hexdigit)
-    })
+impl OfficeTemp {
+    pub(super) fn parse(name: &str) -> Option<Self> {
+        fn hex(s: &str, len: usize) -> bool {
+            s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit())
+        }
+        // Excel writes to an extensionless eight-digit hexadecimal name.
+        if hex(name, 8) {
+            return Some(Self::ExcelSave);
+        }
+        let (stem, ext) = name.rsplit_once('.')?;
+        if !ext.eq_ignore_ascii_case("tmp") {
+            return None;
+        }
+        if hex(stem, 8) {
+            return Some(Self::HexBackup);
+        }
+        if let Some((prefix, suffix)) = stem.split_at_checked(4)
+            && hex(suffix, 4)
+        {
+            if prefix.eq_ignore_ascii_case("~wrd") {
+                return Some(Self::WordSave);
+            }
+            if prefix.eq_ignore_ascii_case("~wrl") {
+                return Some(Self::WordBackup);
+            }
+        }
+        let (prefix, suffix) = stem.split_at_checked(3)?;
+        (prefix.eq_ignore_ascii_case("ppt")
+            && (1..=4).contains(&suffix.len())
+            && suffix.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then_some(Self::PowerPointSave)
+    }
+
+    pub(super) fn backup_for(&self, document: &str) -> bool {
+        let Some((_, ext)) = document.rsplit_once('.') else {
+            return false;
+        };
+        match self {
+            Self::WordBackup => ext.eq_ignore_ascii_case("docx"),
+            Self::HexBackup => ext.eq_ignore_ascii_case("xlsx") || ext.eq_ignore_ascii_case("pptx"),
+            _ => false,
+        }
+    }
+
+    pub(super) fn save_for(&self, document: &str) -> bool {
+        let Some((_, ext)) = document.rsplit_once('.') else {
+            return false;
+        };
+        match self {
+            Self::WordSave => ext.eq_ignore_ascii_case("docx"),
+            Self::ExcelSave => ext.eq_ignore_ascii_case("xlsx"),
+            Self::PowerPointSave => ext.eq_ignore_ascii_case("pptx"),
+            _ => false,
+        }
+    }
 }
 
 impl Database {

@@ -4,6 +4,10 @@
 
 User-facing highlights moved from the former README. Releases hold published assets and verification notes; [debian/changelog](debian/changelog) retains package history. These entries describe changes at release time, not fresh test results or a guarantee of current behavior.
 
+## 0.2.37 — Keep the OneDrive file ID when Office saves through a backup
+
+For recognized Word, Excel and PowerPoint saves on the Linux mount, TwoDrive updates the existing cloud file using its original version check. This also covers small documents. Backups you keep sync separately. The update cannot restore links or history lost before the upgrade. See [#134](https://github.com/LumiaBlack51/twodrive/issues/134).
+
 ## 0.2.36 — Protect local content after a failed save
 
 TwoDrive blocks uploads of truncated data if the final database update fails. Known folders now detect replacements that preserve timestamps and keep processing accessible files when a subfolder cannot be read. GNOME Files loads badges in batches through folder shortcuts. Synced caches enter the cleanup queue when the remote file is replaced or deleted.
