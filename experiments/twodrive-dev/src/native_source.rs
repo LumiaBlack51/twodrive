@@ -3,10 +3,10 @@
 use crate::local_files::{LocalFileBridge, PublishedRead};
 use anyhow::{Context, ensure};
 use std::sync::OnceLock;
-use std::{
-    collections::HashMap,
-    sync::{Mutex, atomic::AtomicBool},
-};
+use std::{collections::HashMap, sync::atomic::AtomicBool};
+#[path = "native_source/downloads.rs"]
+mod downloads;
+use downloads::Downloads;
 use twodrive_core::FileRecord;
 use twodrive_local_files::native::{HydrationRead, HydrationSource};
 use twodrive_local_files::native::{
@@ -17,7 +17,7 @@ use twodrive_local_files::native::{
 pub struct PublishedSource {
     bridge: LocalFileBridge,
     versions: HashMap<Vec<u8>, FileRecord>,
-    download_gate: Mutex<()>,
+    download_gate: Downloads,
 }
 impl PublishedSource {
     pub fn new(bridge: LocalFileBridge, versions: Vec<FileRecord>) -> anyhow::Result<Self> {
@@ -39,7 +39,7 @@ impl PublishedSource {
         Ok(Self {
             bridge,
             versions: map,
-            download_gate: Mutex::new(()),
+            download_gate: Downloads::default(),
         })
     }
     fn version(&self, id: &[u8]) -> anyhow::Result<&FileRecord> {
@@ -51,8 +51,8 @@ impl PublishedSource {
         let expected = self.version(identity)?;
         let _guard = self
             .download_gate
-            .lock()
-            .map_err(|_| anyhow::anyhow!("native download gate poisoned"))?;
+            .acquire(&expected.metadata.remote_id, cancelled)
+            .map_err(anyhow::Error::msg)?;
         self.bridge.open_published_read(expected, cancelled)
     }
 }
@@ -103,14 +103,14 @@ impl HydrationSource for PublishedSource {
 pub struct BoundPublishedSource {
     bridge: LocalFileBridge,
     root: OnceLock<RootReceipt>,
-    download_gate: Mutex<()>,
+    download_gate: Downloads,
 }
 impl BoundPublishedSource {
     pub fn unbound(bridge: LocalFileBridge) -> Self {
         Self {
             bridge,
             root: OnceLock::new(),
-            download_gate: Mutex::new(()),
+            download_gate: Downloads::default(),
         }
     }
     pub fn from_receipt(bridge: LocalFileBridge, receipt: RootReceipt) -> anyhow::Result<Self> {
@@ -188,21 +188,28 @@ impl HydrationSource for BoundPublishedSource {
     ) -> Result<Option<Box<dyn HydrationRead>>, String> {
         (|| -> anyhow::Result<_> {
             let root = self.root.get().context("native source root is not bound")?;
-            let (projection, record) = self.publication(identity)?;
+            let (initial, _) = self.publication(identity)?;
             ensure!(
                 context.root_identity == root.identity.as_slice()
                     && context.volume_serial == root.volume_serial
                     && context.root_file_id == root.file_id
-                    && projection.volume_serial == Some(context.volume_serial)
-                    && projection.native_file_id.as_deref()
+                    && initial.volume_serial == Some(context.volume_serial)
+                    && initial.native_file_id.as_deref()
                         == Some(format!("{:016x}", context.file_id).as_str())
-                    && context.file_size == projection.size,
+                    && context.file_size == initial.size,
                 "native fetch physical binding mismatch"
             );
             let _guard = self
                 .download_gate
-                .lock()
-                .map_err(|_| anyhow::anyhow!("native download gate poisoned"))?;
+                .acquire(&initial.local_id, cancelled)
+                .map_err(anyhow::Error::msg)?;
+            // A same-file waiter must re-read both the projection and its
+            // cache binding after the previous download publishes.
+            let (projection, record) = self.publication(identity)?;
+            ensure!(
+                projection == initial,
+                "native publication changed while waiting"
+            );
             let read = self.bridge.open_published_read(&record, cancelled)?;
             Ok(Some(Box::new(read) as Box<dyn HydrationRead>))
         })()

@@ -1545,125 +1545,6 @@ fn metadata_handle(path: &Path) -> Result<Handle> {
     Ok(Handle(handle, false))
 }
 
-#[cfg(test)]
-mod retained_lease_tests {
-    use super::*;
-    #[test]
-    fn ordinary_converted_directory_and_files_require_manifest_ids_and_retain_bytes() {
-        use std::fs;
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
-        let dataset = Dataset::VisualV1;
-        for entry in dataset.directories() {
-            fs::create_dir(root.join(entry.relative_path)).unwrap();
-        }
-        for (index, entry) in dataset.files().into_iter().enumerate() {
-            fs::write(root.join(entry.relative_path), dataset.bytes(index)).unwrap();
-        }
-        let nodes = dataset
-            .entries()
-            .into_iter()
-            .map(|entry| RegisteredPlaceholder {
-                path: root.join(entry.relative_path),
-                identity: entry.id.into_bytes(),
-                size: entry.size,
-                directory: entry.directory,
-                reverted: true,
-            })
-            .collect::<Vec<_>>();
-        require_exact_tree(&root, &nodes).unwrap();
-        let (volume, root_file_id, _) = file_binding(metadata_handle(&root).unwrap().0).unwrap();
-        let manifest = RetentionManifest {
-            schema_version: 1,
-            dataset,
-            volume_serial: volume,
-            root_file_id,
-            entries: nodes
-                .iter()
-                .map(|node| {
-                    let (_, file_id, directory) =
-                        file_binding(metadata_handle(&node.path).unwrap().0).unwrap();
-                    BoundEntry {
-                        relative_path: relative_name(&root, &node.path).unwrap(),
-                        file_id,
-                        directory,
-                    }
-                })
-                .collect(),
-        };
-        manifest.validate().unwrap();
-        let directory_guard = directory_handle(&nodes[0].path).unwrap();
-        let mut leases = Vec::new();
-        for node in nodes
-            .iter()
-            .filter(|n| !n.directory)
-            .chain(nodes.iter().filter(|n| n.directory))
-        {
-            let lease = RetainedPlaceholder::open_node(
-                &node.path,
-                &node.identity,
-                node.size,
-                node.directory,
-            )
-            .unwrap();
-            let (observed, placeholder) =
-                authorize_retained_node(lease.handle.0, node, &root, Some(&manifest)).unwrap();
-            assert!(authorize_retained_node(lease.handle.0, node, &root, None).is_err());
-            assert!(observed.resident);
-            assert!(!placeholder);
-            leases.push(lease);
-        }
-        assert_eq!(
-            fs::OpenOptions::new()
-                .write(true)
-                .truncate(true)
-                .open(&nodes[1].path)
-                .unwrap_err()
-                .raw_os_error(),
-            Some(ERROR_SHARING_VIOLATION as i32)
-        );
-        drop(leases);
-        drop(directory_guard);
-        assert_eq!(fs::read(&nodes[2].path).unwrap(), dataset.bytes(1));
-        let replacement = root.join("replacement.tmp");
-        fs::write(&replacement, dataset.bytes(0)).unwrap();
-        fs::rename(&replacement, &nodes[1].path).unwrap();
-        let lease = RetainedPlaceholder::open_node(
-            &nodes[1].path,
-            &nodes[1].identity,
-            nodes[1].size,
-            false,
-        )
-        .unwrap();
-        assert!(
-            authorize_retained_node(lease.handle.0, &nodes[1], &root, Some(&manifest)).is_err()
-        );
-        drop(lease);
-        fs::write(root.join("unexpected.bin"), b"preserve").unwrap();
-        assert!(require_exact_tree(&root, &nodes).is_err());
-    }
-    #[test]
-    fn retained_lease_refuses_truncation_until_conversion_owner_releases_it() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("ordinary-generated.bin");
-        std::fs::write(&path, b"complete retained data").unwrap();
-        let lease = RetainedPlaceholder::open(&path, b"unused-ordinary-identity", 22).unwrap();
-        let denied = std::fs::OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .open(&path)
-            .unwrap_err();
-        assert_eq!(denied.raw_os_error(), Some(ERROR_SHARING_VIOLATION as i32));
-        drop(lease);
-        assert_eq!(std::fs::read(&path).unwrap(), b"complete retained data");
-        std::fs::write(&path, b"ordinary write after conversion").unwrap();
-        assert_eq!(
-            std::fs::read(&path).unwrap(),
-            b"ordinary write after conversion"
-        );
-    }
-}
-
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct NativeObservation {
     pub logical_size: u64,
@@ -2602,5 +2483,124 @@ mod tests {
         assert!(!real.join("new-fixture").exists());
         fs::remove_dir(&link).unwrap();
         assert_eq!(fs::read(real.join("marker")).unwrap(), b"generated marker");
+    }
+}
+
+#[cfg(test)]
+mod retained_lease_tests {
+    use super::*;
+    #[test]
+    fn ordinary_converted_directory_and_files_require_manifest_ids_and_retain_bytes() {
+        use std::fs;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let dataset = Dataset::VisualV1;
+        for entry in dataset.directories() {
+            fs::create_dir(root.join(entry.relative_path)).unwrap();
+        }
+        for (index, entry) in dataset.files().into_iter().enumerate() {
+            fs::write(root.join(entry.relative_path), dataset.bytes(index)).unwrap();
+        }
+        let nodes = dataset
+            .entries()
+            .into_iter()
+            .map(|entry| RegisteredPlaceholder {
+                path: root.join(entry.relative_path),
+                identity: entry.id.into_bytes(),
+                size: entry.size,
+                directory: entry.directory,
+                reverted: true,
+            })
+            .collect::<Vec<_>>();
+        require_exact_tree(&root, &nodes).unwrap();
+        let (volume, root_file_id, _) = file_binding(metadata_handle(&root).unwrap().0).unwrap();
+        let manifest = RetentionManifest {
+            schema_version: 1,
+            dataset,
+            volume_serial: volume,
+            root_file_id,
+            entries: nodes
+                .iter()
+                .map(|node| {
+                    let (_, file_id, directory) =
+                        file_binding(metadata_handle(&node.path).unwrap().0).unwrap();
+                    BoundEntry {
+                        relative_path: relative_name(&root, &node.path).unwrap(),
+                        file_id,
+                        directory,
+                    }
+                })
+                .collect(),
+        };
+        manifest.validate().unwrap();
+        let directory_guard = directory_handle(&nodes[0].path).unwrap();
+        let mut leases = Vec::new();
+        for node in nodes
+            .iter()
+            .filter(|n| !n.directory)
+            .chain(nodes.iter().filter(|n| n.directory))
+        {
+            let lease = RetainedPlaceholder::open_node(
+                &node.path,
+                &node.identity,
+                node.size,
+                node.directory,
+            )
+            .unwrap();
+            let (observed, placeholder) =
+                authorize_retained_node(lease.handle.0, node, &root, Some(&manifest)).unwrap();
+            assert!(authorize_retained_node(lease.handle.0, node, &root, None).is_err());
+            assert!(observed.resident);
+            assert!(!placeholder);
+            leases.push(lease);
+        }
+        assert_eq!(
+            fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&nodes[1].path)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(ERROR_SHARING_VIOLATION as i32)
+        );
+        drop(leases);
+        drop(directory_guard);
+        assert_eq!(fs::read(&nodes[2].path).unwrap(), dataset.bytes(1));
+        let replacement = root.join("replacement.tmp");
+        fs::write(&replacement, dataset.bytes(0)).unwrap();
+        fs::rename(&replacement, &nodes[1].path).unwrap();
+        let lease = RetainedPlaceholder::open_node(
+            &nodes[1].path,
+            &nodes[1].identity,
+            nodes[1].size,
+            false,
+        )
+        .unwrap();
+        assert!(
+            authorize_retained_node(lease.handle.0, &nodes[1], &root, Some(&manifest)).is_err()
+        );
+        drop(lease);
+        fs::write(root.join("unexpected.bin"), b"preserve").unwrap();
+        assert!(require_exact_tree(&root, &nodes).is_err());
+    }
+    #[test]
+    fn retained_lease_refuses_truncation_until_conversion_owner_releases_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("ordinary-generated.bin");
+        std::fs::write(&path, b"complete retained data").unwrap();
+        let lease = RetainedPlaceholder::open(&path, b"unused-ordinary-identity", 22).unwrap();
+        let denied = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap_err();
+        assert_eq!(denied.raw_os_error(), Some(ERROR_SHARING_VIOLATION as i32));
+        drop(lease);
+        assert_eq!(std::fs::read(&path).unwrap(), b"complete retained data");
+        std::fs::write(&path, b"ordinary write after conversion").unwrap();
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"ordinary write after conversion"
+        );
     }
 }

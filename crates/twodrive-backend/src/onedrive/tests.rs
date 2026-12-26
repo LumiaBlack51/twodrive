@@ -326,8 +326,8 @@ fn upload_session_sends_sequential_ranges_and_finishes_with_metadata() {
         &Client::new(),
         &upload_url,
         "/large.bin",
-        &source_path,
-        UPLOAD_FRAGMENT_SIZE as u64 + 3,
+        &mut super::upload::UploadContents::inspect(&source_path, UPLOAD_FRAGMENT_SIZE as u64 + 3)
+            .unwrap(),
         0,
         &mut |done, total| {
             progress.push((done, total));
@@ -404,8 +404,8 @@ fn upload_session_resumes_from_a_persisted_offset() {
         &Client::new(),
         &upload_url,
         "/large.bin",
-        &source_path,
-        UPLOAD_FRAGMENT_SIZE as u64 + 3,
+        &mut super::upload::UploadContents::inspect(&source_path, UPLOAD_FRAGMENT_SIZE as u64 + 3)
+            .unwrap(),
         UPLOAD_FRAGMENT_SIZE as u64,
         &mut |_, _| Ok(()),
     )
@@ -574,4 +574,184 @@ fn upload_session_store_is_shared_for_the_same_data_path() {
     drop(first);
     drop(second);
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn revision_upload_never_sends_a_changed_tail_and_accepts_a_new_revision() {
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let (_sandbox, graph) = super::desktop::tests::backend(&server);
+    let base = format!("http://{}", server.server_addr());
+    let source = graph.upload_sessions_path.with_file_name("sample.bin");
+    let size = UPLOAD_FRAGMENT_SIZE + 3;
+    let write = |byte| -> anyhow::Result<()> {
+        fs::write(&source, vec![byte; size])?;
+        fs::File::options().write(true).open(&source)?.set_times(
+            fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH + Duration::from_secs(123)),
+        )?;
+        Ok(())
+    };
+    let worker = thread::spawn(move || {
+        let mut received = Vec::new();
+        loop {
+            let mut request = server
+                .recv_timeout(Duration::from_secs(20))
+                .unwrap()
+                .unwrap();
+            if request.url() == "/done" {
+                request.respond(Response::empty(200)).unwrap();
+                return received;
+            }
+            let mut data = Vec::new();
+            request.as_reader().read_to_end(&mut data).unwrap();
+            assert!(data.iter().all(|b| *b == data[0]));
+            received.push((request.url().to_owned(), data.len(), data[0]));
+            let response = if data.len() == UPLOAD_FRAGMENT_SIZE {
+                Response::from_string(format!(
+                    r#"{{"nextExpectedRanges":["{}-"]}}"#,
+                    UPLOAD_FRAGMENT_SIZE
+                ))
+                .with_status_code(202)
+            } else {
+                Response::from_string(format!(
+                    r#"{{"id":"item","name":"sample.bin","size":{size},"eTag":"v"}}"#
+                ))
+                .with_status_code(201)
+            };
+            request.respond(response).unwrap();
+        }
+    });
+    let client = Client::new();
+    let send = |path: &str, progress: &mut dyn FnMut(u64, u64) -> anyhow::Result<()>| {
+        upload_session_file(
+            &client,
+            &format!("{base}/{path}"),
+            "/sample.bin",
+            &mut super::upload::UploadContents::inspect(&source, size as u64)?,
+            0,
+            progress,
+        )
+    };
+    write(1).unwrap();
+    let changed = send("first", &mut |done, _| {
+        if done == UPLOAD_FRAGMENT_SIZE as u64 {
+            write(2)?;
+        }
+        Ok(())
+    });
+    let next = send("second", &mut |_, _| Ok(()));
+    let truncated = send("truncate", &mut |done, _| {
+        if done == UPLOAD_FRAGMENT_SIZE as u64 {
+            fs::File::options()
+                .write(true)
+                .open(&source)?
+                .set_len(done)?;
+        }
+        Ok(())
+    });
+    client.get(format!("{base}/done")).send().unwrap();
+    let received = worker.join().unwrap();
+    assert_eq!(
+        received,
+        [
+            ("/first".to_owned(), UPLOAD_FRAGMENT_SIZE, 1),
+            ("/second".to_owned(), UPLOAD_FRAGMENT_SIZE, 2),
+            ("/second".to_owned(), 3, 2),
+            ("/truncate".to_owned(), UPLOAD_FRAGMENT_SIZE, 2),
+        ]
+    );
+    assert!(changed.is_err());
+    assert!(truncated.is_err());
+    assert_eq!(next.unwrap().size, size as u64);
+}
+
+#[test]
+fn revision_upload_reports_structured_conflict_without_session_or_remote_text() {
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let (_sandbox, graph) = super::desktop::tests::backend(&server);
+    let url = format!("http://{}/private-upload-link", server.server_addr());
+    let source = graph.upload_sessions_path.with_file_name("sample.bin");
+    fs::write(&source, b"abc").unwrap();
+    let worker = thread::spawn(move || {
+        let request = server
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        request
+            .respond(
+                Response::from_string(
+                    r#"{"error":{"code":"nameAlreadyExists","message":"private-name"}}"#,
+                )
+                .with_status_code(409),
+            )
+            .unwrap();
+    });
+    let result = upload_session_file(
+        &Client::new(),
+        &url,
+        "/sample.bin",
+        &mut super::upload::UploadContents::inspect(&source, 3).unwrap(),
+        0,
+        &mut |_, _| Ok(()),
+    );
+    worker.join().unwrap();
+    let error = result.unwrap_err();
+    assert!(!error.to_string().contains("private-"));
+    assert_eq!(
+        error
+            .downcast_ref::<crate::diagnostics::RequestFailure>()
+            .unwrap()
+            .status,
+        409
+    );
+}
+
+#[test]
+fn revision_upload_checks_an_unaligned_resume_and_refuses_legacy_partial_sessions() {
+    use sha2::{Digest, Sha256};
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let (_sandbox, graph) = super::desktop::tests::backend(&server);
+    let url = format!("http://{}/session", server.server_addr());
+    let source = graph.upload_sessions_path.with_file_name("sample.bin");
+    fs::write(&source, b"abcde").unwrap();
+    let mut contents = super::upload::UploadContents::inspect(&source, 5).unwrap();
+    graph
+        .save_upload_session(
+            "/sample.bin".into(),
+            PersistedUploadSession {
+                upload_url: url.clone(),
+                source_size: 5,
+                source_modified_unix: 1,
+                remote_id: None,
+                if_match: None,
+                create_only: true,
+                source_digest: Some(format!("{:x}", Sha256::digest(b"abcde"))),
+            },
+        )
+        .unwrap();
+    assert!(
+        graph
+            .matching_upload_session("/sample.bin", 5, 1, None, None, &contents.digest)
+            .unwrap()
+            .is_none()
+    );
+    let client = Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+    let error = upload_session_file(
+        &client,
+        &url,
+        "/sample.bin",
+        &mut contents,
+        2,
+        &mut |done, _| {
+            assert_eq!(done, 2);
+            // The suffix is unchanged; the prefix of its original fragment is not.
+            fs::write(&source, b"XXcde")?;
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("local content changed"));
+    assert!(server.try_recv().unwrap().is_none());
 }

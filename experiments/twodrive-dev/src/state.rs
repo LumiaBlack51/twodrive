@@ -66,135 +66,6 @@ fn persist_windows(
     unreachable!()
 }
 
-#[cfg(all(test, windows))]
-mod atomic_windows_tests {
-    use super::*;
-    use std::os::windows::fs::OpenOptionsExt;
-
-    #[test]
-    fn temporary_delete_denial_recovers_without_removing_old_content() {
-        let root = tempfile::tempdir().unwrap();
-        let target = root.path().join("config.json");
-        fs::write(&target, b"old content").unwrap();
-        let mut lock = Some(
-            OpenOptions::new()
-                .read(true)
-                .share_mode(3)
-                .open(&target)
-                .unwrap(),
-        );
-        let mut output = tempfile::NamedTempFile::new_in(root.path()).unwrap();
-        output.write_all(b"new content").unwrap();
-        output.as_file().sync_all().unwrap();
-        // This is the prior unretried replacement behavior, against a real handle.
-        let denied = output.persist(&target).unwrap_err();
-        assert!(matches!(denied.error.raw_os_error(), Some(5 | 32 | 33)));
-        assert_eq!(fs::read(&target).unwrap(), b"old content");
-        let mut retries = 0;
-        persist_windows(denied.file, &target, |_| {
-            retries += 1;
-            assert_eq!(fs::read(&target).unwrap(), b"old content");
-            drop(lock.take());
-        })
-        .unwrap();
-        assert_eq!(retries, 1);
-        assert_eq!(fs::read(&target).unwrap(), b"new content");
-    }
-
-    #[test]
-    fn persistent_delete_denial_is_bounded_and_keeps_previous_configuration() {
-        let root = tempfile::tempdir().unwrap();
-        let target = root.path().join("config.json");
-        fs::write(&target, b"old content").unwrap();
-        let _lock = OpenOptions::new()
-            .read(true)
-            .share_mode(3)
-            .open(&target)
-            .unwrap();
-        let mut output = tempfile::NamedTempFile::new_in(root.path()).unwrap();
-        output.write_all(b"new content").unwrap();
-        let mut retries = 0;
-        assert!(persist_windows(output, &target, |_| retries += 1).is_err());
-        assert_eq!(retries, 6);
-        assert_eq!(fs::read(&target).unwrap(), b"old content");
-        let state = State::new(root.path().join("private")).unwrap();
-        state
-            .save("profiles.json", &serde_json::json!({"name":"old"}))
-            .unwrap();
-        let _state_lock = OpenOptions::new()
-            .read(true)
-            .share_mode(3)
-            .open(state.dir.join("profiles.json"))
-            .unwrap();
-        assert!(
-            state
-                .save("profiles.json", &serde_json::json!({"name":"new"}))
-                .is_err()
-        );
-        assert_eq!(
-            state.read::<serde_json::Value>("profiles.json").unwrap()["name"],
-            "old"
-        );
-    }
-}
-
-#[cfg(test)]
-mod export_tests {
-    use super::*;
-    #[test]
-    fn exported_connection_is_private_single_use_and_replacement_is_explicit() {
-        let root = tempfile::tempdir().unwrap();
-        let state = State::new(root.path().join("private")).unwrap();
-        let shared = root.path().join("shared");
-        fs::create_dir(&shared).unwrap();
-        state
-            .save(
-                "share.json",
-                &Share {
-                    root: shared.clone(),
-                    writable: true,
-                    address: EndpointAddr::new(state.identity().unwrap().public()),
-                },
-            )
-            .unwrap();
-        let output = root.path().join("connection.json");
-        state.export_connection(&output, "My PC", false).unwrap();
-        let original = fs::read(&output).unwrap();
-        let value: serde_json::Value = serde_json::from_slice(&original).unwrap();
-        assert_eq!(value["connection"]["name"], "My PC");
-        assert_eq!(value["connection"]["writable"], true);
-        assert!(
-            !String::from_utf8(original.clone())
-                .unwrap()
-                .contains(&root.path().to_string_lossy().to_string())
-        );
-        let first: Invitation = serde_json::from_slice(&original).unwrap();
-        assert!(state.export_connection(&output, "My PC", false).is_err());
-        assert_eq!(fs::read(&output).unwrap(), original);
-        assert!(state.authorize("first", Some(&first.secret)).unwrap());
-        assert!(!state.authorize("second", Some(&first.secret)).unwrap());
-        state.export_connection(&output, "My PC", true).unwrap();
-        let second: Invitation = serde_json::from_slice(&fs::read(&output).unwrap()).unwrap();
-        assert_ne!(first.secret, second.secret);
-        assert!(!state.authorize("second", Some(&first.secret)).unwrap());
-        assert!(state.authorize("second", Some(&second.secret)).unwrap());
-        assert!(!state.authorize("third", Some(&second.secret)).unwrap());
-        assert!(
-            state
-                .export_connection(&shared.join("leak.json"), "My PC", false)
-                .is_err()
-        );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                fs::metadata(output).unwrap().permissions().mode() & 0o077,
-                0
-            );
-        }
-    }
-}
-
 #[derive(Serialize, Deserialize)]
 pub struct Invitation {
     pub version: u8,
@@ -477,5 +348,134 @@ impl State {
             control.invitation = None;
             Ok(true)
         })
+    }
+}
+
+#[cfg(all(test, windows))]
+mod atomic_windows_tests {
+    use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    #[test]
+    fn temporary_delete_denial_recovers_without_removing_old_content() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("config.json");
+        fs::write(&target, b"old content").unwrap();
+        let mut lock = Some(
+            OpenOptions::new()
+                .read(true)
+                .share_mode(3)
+                .open(&target)
+                .unwrap(),
+        );
+        let mut output = tempfile::NamedTempFile::new_in(root.path()).unwrap();
+        output.write_all(b"new content").unwrap();
+        output.as_file().sync_all().unwrap();
+        // This is the prior unretried replacement behavior, against a real handle.
+        let denied = output.persist(&target).unwrap_err();
+        assert!(matches!(denied.error.raw_os_error(), Some(5 | 32 | 33)));
+        assert_eq!(fs::read(&target).unwrap(), b"old content");
+        let mut retries = 0;
+        persist_windows(denied.file, &target, |_| {
+            retries += 1;
+            assert_eq!(fs::read(&target).unwrap(), b"old content");
+            drop(lock.take());
+        })
+        .unwrap();
+        assert_eq!(retries, 1);
+        assert_eq!(fs::read(&target).unwrap(), b"new content");
+    }
+
+    #[test]
+    fn persistent_delete_denial_is_bounded_and_keeps_previous_configuration() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("config.json");
+        fs::write(&target, b"old content").unwrap();
+        let _lock = OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .open(&target)
+            .unwrap();
+        let mut output = tempfile::NamedTempFile::new_in(root.path()).unwrap();
+        output.write_all(b"new content").unwrap();
+        let mut retries = 0;
+        assert!(persist_windows(output, &target, |_| retries += 1).is_err());
+        assert_eq!(retries, 6);
+        assert_eq!(fs::read(&target).unwrap(), b"old content");
+        let state = State::new(root.path().join("private")).unwrap();
+        state
+            .save("profiles.json", &serde_json::json!({"name":"old"}))
+            .unwrap();
+        let _state_lock = OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .open(state.dir.join("profiles.json"))
+            .unwrap();
+        assert!(
+            state
+                .save("profiles.json", &serde_json::json!({"name":"new"}))
+                .is_err()
+        );
+        assert_eq!(
+            state.read::<serde_json::Value>("profiles.json").unwrap()["name"],
+            "old"
+        );
+    }
+}
+
+#[cfg(test)]
+mod export_tests {
+    use super::*;
+    #[test]
+    fn exported_connection_is_private_single_use_and_replacement_is_explicit() {
+        let root = tempfile::tempdir().unwrap();
+        let state = State::new(root.path().join("private")).unwrap();
+        let shared = root.path().join("shared");
+        fs::create_dir(&shared).unwrap();
+        state
+            .save(
+                "share.json",
+                &Share {
+                    root: shared.clone(),
+                    writable: true,
+                    address: EndpointAddr::new(state.identity().unwrap().public()),
+                },
+            )
+            .unwrap();
+        let output = root.path().join("connection.json");
+        state.export_connection(&output, "My PC", false).unwrap();
+        let original = fs::read(&output).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        assert_eq!(value["connection"]["name"], "My PC");
+        assert_eq!(value["connection"]["writable"], true);
+        assert!(
+            !String::from_utf8(original.clone())
+                .unwrap()
+                .contains(&root.path().to_string_lossy().to_string())
+        );
+        let first: Invitation = serde_json::from_slice(&original).unwrap();
+        assert!(state.export_connection(&output, "My PC", false).is_err());
+        assert_eq!(fs::read(&output).unwrap(), original);
+        assert!(state.authorize("first", Some(&first.secret)).unwrap());
+        assert!(!state.authorize("second", Some(&first.secret)).unwrap());
+        state.export_connection(&output, "My PC", true).unwrap();
+        let second: Invitation = serde_json::from_slice(&fs::read(&output).unwrap()).unwrap();
+        assert_ne!(first.secret, second.secret);
+        assert!(!state.authorize("second", Some(&first.secret)).unwrap());
+        assert!(state.authorize("second", Some(&second.secret)).unwrap());
+        assert!(!state.authorize("third", Some(&second.secret)).unwrap());
+        assert!(
+            state
+                .export_connection(&shared.join("leak.json"), "My PC", false)
+                .is_err()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(output).unwrap().permissions().mode() & 0o077,
+                0
+            );
+        }
     }
 }
