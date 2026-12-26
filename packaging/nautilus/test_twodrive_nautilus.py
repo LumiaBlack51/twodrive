@@ -157,7 +157,9 @@ class MainThreadTests(unittest.TestCase):
 
     def test_poll_uses_native_async_reader_without_python_threads(self):
         callbacks = []
-        with patch.dict(EXTENSION.TRACKED_FILES, {"/poll": {}}, clear=True), \
+        tracked = {"/poll": {"seen": EXTENSION.time.monotonic()}}
+        with patch.dict(EXTENSION.TRACKED_FILES, tracked, clear=True), \
+             patch.dict(EXTENSION.PENDING_STATES, {}, clear=True), \
              patch.object(EXTENSION, "POLL_IN_PROGRESS", False), \
              patch.object(EXTENSION, "read_states_async", side_effect=lambda paths, cb: callbacks.append(cb)), \
              patch.object(EXTENSION.threading, "Thread", side_effect=AssertionError("embedded Python worker")), \
@@ -165,7 +167,7 @@ class MainThreadTests(unittest.TestCase):
             self.assertTrue(EXTENSION.poll_tracked_files())
             self.assertTrue(EXTENSION.POLL_IN_PROGRESS)
             callbacks[0]({"/poll": "cached"})
-            refresh.assert_called_once_with({"/poll": "cached"})
+            refresh.assert_called_once_with({"/poll": "cached"}, tracked)
             self.assertFalse(EXTENSION.POLL_IN_PROGRESS)
 
     def test_failed_poll_preserves_existing_emblem_state(self):
@@ -227,6 +229,80 @@ class MainThreadTests(unittest.TestCase):
             EXTENSION.TwoDriveExtension().update_file_info(file_info)
 
 
+class RefreshQueueTests(unittest.TestCase):
+    def setUp(self):
+        self.provider = EXTENSION.TwoDriveExtension()
+        self.idle, self.reads, self.badges = [], [], {}
+        self.now = 1000
+        self.addCleanup(patch.stopall)
+        for name in ("TRACKED_FILES", "STATUS_CACHE", "TRANSIENT_STATES", "PENDING_STATES"):
+            patch.dict(getattr(EXTENSION, name), {}, clear=True).start()
+        patch.object(EXTENSION, "POLL_QUEUED", False).start()
+        patch.object(EXTENSION, "POLL_IN_PROGRESS", False).start()
+        patch.object(EXTENSION, "start_refresh_timer", lambda: None).start()
+        patch.object(EXTENSION, "log", lambda message: None).start()
+        patch.object(EXTENSION, "cloud_path", lambda info: info.path).start()
+        patch.object(EXTENSION.time, "monotonic", lambda: self.now).start()
+        patch.object(EXTENSION.GLib, "idle_add", self.idle.append).start()
+        patch.object(EXTENSION, "read_states_async",
+                     lambda paths, cb: self.reads.append((paths, cb))).start()
+
+    def visit(self, index):
+        path = f"/file-{index}"
+        info = types.SimpleNamespace(path=path)
+        info.add_emblem = lambda badge: self.badges.update({path: badge})
+        info.invalidate_extension_info = lambda: self.provider.update_file_info(info)
+        self.provider.update_file_info(info)
+
+    def drain(self):
+        # Simulate GLib turns and delayed helper completions, never two helpers at once.
+        for _ in range(30):
+            if self.idle:
+                self.assertFalse(self.idle.pop(0)())
+            if not self.reads:
+                self.assertFalse(self.idle)
+                return
+            self.assertEqual(len(self.reads), 1)
+            paths, callback = self.reads.pop()
+            self.assertLessEqual(len(paths), EXTENSION.MAX_TRACKED_FILES)
+            callback(dict.fromkeys(paths, "cached"))
+        self.fail("state reads did not drain")
+
+    def test_first_visit_larger_than_tracking_window_refreshes_every_file(self):
+        for index in range(1000):
+            self.visit(index)
+        self.assertEqual(len(self.idle), 1)
+        self.drain()
+        self.assertEqual(len(self.badges), 1000)
+        self.assertEqual(set(self.badges.values()), {"emblem-twodrive-synced"})
+        self.assertEqual(len(EXTENSION.TRACKED_FILES), 500)
+
+    def test_arrivals_during_read_do_not_replace_outstanding_refreshes(self):
+        for index in range(500):
+            self.visit(index)
+        self.idle.pop()()
+        self.assertEqual(len(self.reads), 1)
+        for index in range(500, 1000):
+            self.visit(index)
+        self.drain()
+        self.assertEqual(len(self.badges), 1000)
+        self.assertFalse(EXTENSION.POLL_IN_PROGRESS)
+
+    def test_cache_bounds_and_expiry_are_independent_of_tracking_eviction(self):
+        for batch in range(10):
+            for index in range(500):
+                self.visit(batch * 500 + index)
+            self.drain()
+        self.assertEqual(len(EXTENSION.TRACKED_FILES), 500)
+        with self.subTest(check="capacity"):
+            self.assertLessEqual(len(EXTENSION.STATUS_CACHE), 2000)
+        self.now += EXTENSION.TRACKED_TTL + 1
+        EXTENSION.poll_tracked_files()
+        self.drain()
+        self.assertEqual(len(EXTENSION.TRACKED_FILES), 0)
+        self.assertEqual(len(EXTENSION.STATUS_CACHE), 0)
+
+
 class ReleaseEmblemTests(unittest.TestCase):
     def test_upload_then_release_has_two_emblems_until_cloud_only(self):
         for state in ("writing", "dirty", "uploading"):
@@ -270,9 +346,17 @@ class PinEmblemTests(unittest.TestCase):
         self.conn.commit()
         self.addCleanup(patch.stopall)
         patch.object(EXTENSION.os.path, "expanduser", return_value=os.fspath(self.db_path)).start()
-        for mapping in (EXTENSION.STATUS_CACHE, EXTENSION.TRANSIENT_STATES, EXTENSION.TRACKED_FILES):
+        for mapping in (EXTENSION.STATUS_CACHE, EXTENSION.TRANSIENT_STATES,
+                        EXTENSION.TRACKED_FILES, EXTENSION.PENDING_STATES):
             patch.dict(mapping, {}, clear=True).start()
         patch.object(EXTENSION, "log").start()
+
+    def test_incomplete_write_marks_file_and_parent_as_errors(self):
+        self.conn.execute("update files set state='incomplete', cache_path='/cache/file' where path='/project/file'")
+        self.conn.commit()
+        states = EXTENSION.db_states_for(["/project", "/project/file"])
+        for path in ("/project", "/project/file"):
+            self.assertEqual(EXTENSION.emblems_for_state(states[path]), ["emblem-twodrive-error"])
 
     def test_persisted_pin_shows_cloud_and_pin_until_cache_publication(self):
         path = "/project/file"
@@ -361,6 +445,23 @@ class PinEmblemTests(unittest.TestCase):
 
 
 class ActionSequenceTests(unittest.TestCase):
+    def test_sync_notification_reports_exit_status_even_without_output(self):
+        for rc, output in [(0, ""), (1, ""), (3, "connection lost")]:
+            with self.subTest(rc=rc), \
+                 patch.object(EXTENSION, "log"), \
+                 patch.object(EXTENSION, "schedule_refreshes"), \
+                 patch.object(EXTENSION, "notify") as notify, \
+                 patch.object(EXTENSION, "run_local_async") as run:
+                EXTENSION.run_action("sync", ["/file"], [])
+                run.call_args.args[1](EXTENSION.subprocess.CompletedProcess([], rc, output))
+                title, body = notify.call_args.args
+                if rc:
+                    self.assertIn("failed", title)
+                    self.assertIn(output or str(rc), body)
+                    self.assertNotIn("sync finished", body)
+                else:
+                    self.assertEqual((title, body), ("TwoDrive sync", "sync finished"))
+
     def test_multi_selection_runs_in_order_and_clears_each_completed_request(self):
         callbacks, notifications = [], []
         paths = ["/first", "/second"]

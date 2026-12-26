@@ -29,7 +29,9 @@ impl Database {
                 || (size == 0 && record.cache_path.is_none()),
             "truncate requires the inspected cache"
         );
-        let state = if self.excludes_upload(record) {
+        let state = if record.state == FileState::Incomplete {
+            FileState::Incomplete
+        } else if self.excludes_upload(record) {
             FileState::LocalOnly
         } else {
             FileState::Writing
@@ -97,7 +99,9 @@ impl PathResize<'_> {
     fn complete(self, writer_open: bool, restore: bool) -> anyhow::Result<()> {
         let m = &self.record.metadata;
         let now = now_unix();
-        let closed = !writer_open && self.state == FileState::Writing;
+        let reset = self.state == FileState::Incomplete && self.size == 0;
+        let local = reset && self.db.excludes_upload(self.record);
+        let closed = !writer_open && (self.state == FileState::Writing || reset && !local);
         let mut conn = self.db.connect()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let owned: bool = tx.query_row(
@@ -143,13 +147,14 @@ impl PathResize<'_> {
             tx.execute(
                 "UPDATE files SET size=?1, modified_unix=?2, upload_after=?3, upload_retry_seconds=0,
                     office_backup_from=NULL, office_replacement_id=NULL,
-                    state=CASE WHEN ?4 THEN 'dirty' ELSE state END,
+                    state=CASE WHEN ?4 THEN 'dirty' WHEN ?7 THEN 'local_only'
+                        WHEN ?8 THEN 'writing' ELSE state END,
                     first_unpublished_write=CASE WHEN ?5 AND state='writing'
                         THEN COALESCE(first_unpublished_write,?2) END
                  WHERE remote_id=?6",
                 params![i64::try_from(self.size)?, now,
                     if closed { super::periodic::office_upload_after(&m.path, self.size, now) } else { None },
-                    closed, writer_open, m.remote_id],
+                    closed, writer_open, m.remote_id, local, reset],
             )?;
         }
         tx.commit()?;

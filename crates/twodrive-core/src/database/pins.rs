@@ -126,8 +126,8 @@ impl Database {
             let effective = r.explicit || origin.is_some();
             let release = r.pending_release && !effective;
             let state = match r.state.as_str() {
-                protected @ ("local_only" | "writing" | "dirty" | "uploading" | "conflict"
-                | "error") => protected,
+                protected @ ("local_only" | "writing" | "incomplete" | "dirty" | "uploading"
+                | "conflict" | "error") => protected,
 
                 _ if effective && (r.directory || r.cached) => "pinned",
                 _ if effective => "hydrating",

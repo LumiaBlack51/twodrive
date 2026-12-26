@@ -13,6 +13,7 @@ impl<B: CloudBackend> TwoDriveFs<B> {
         cache_guard.lock_shared()?;
         let fh = self.next_fh;
         self.next_fh += 1;
+        self.inodes.open_handle(ino);
         self.read_handles.insert(
             fh,
             ReadHandle {
@@ -89,6 +90,7 @@ impl<B: CloudBackend> TwoDriveFs<B> {
         let Some(handle) = self.read_handles.remove(&fh) else {
             return Ok(());
         };
+        self.inodes.close_handle(handle.ino);
         let cache_path = handle.unlinked.then(|| handle.cache_path.clone());
         drop(handle);
         if let Some(cache_path) = cache_path {

@@ -83,6 +83,10 @@ impl<B: CloudBackend> TwoDriveFs<B> {
             return None;
         }
 
+        // A replacement may reuse the database identity of its former
+        // target. Only a linked inode can resolve by ID. Detached handles
+        // retain their original descriptor and attributes independently.
+        self.inodes.path_for_ino(ino)?;
         let cached = self.inodes.record_for_ino(ino)?;
         // Background workers can retire a row without updating this table.
         // A path occupied by another identity must never revive the old inode.
@@ -142,6 +146,48 @@ impl<B: CloudBackend> TwoDriveFs<B> {
                 .ok()?;
                 unlinked_file_attr(ino, &handle._cache_guard, size)
             })
+    }
+
+    fn open_directory_handle(&mut self, ino: u64) -> Option<u64> {
+        let path = self.inodes.path_for_ino(ino)?.to_owned();
+        self.refresh_child_records(&path);
+        let mut entries = vec![
+            (ino, FileType::Directory, ".".to_string()),
+            (
+                self.inodes.parent_ino(&path).unwrap_or(ROOT_INO),
+                FileType::Directory,
+                "..".to_string(),
+            ),
+        ];
+        entries.extend(
+            self.inodes
+                .children_for_ino(ino)
+                .into_iter()
+                .map(|(ino, record)| (ino, file_type(&record.metadata), record.metadata.name)),
+        );
+        let fh = self.next_fh;
+        self.next_fh += 1;
+        // readdir uses this immutable snapshot, independent of subsequent
+        // refreshes. Its entries do not count as kernel lookups.
+        for (child, _, _) in &entries {
+            self.inodes.open_handle(*child);
+        }
+        self.directory_handles.insert(fh, entries);
+        Some(fh)
+    }
+
+    fn close_directory_handle(&mut self, fh: u64) {
+        if let Some(entries) = self.directory_handles.remove(&fh) {
+            for (ino, _, _) in entries {
+                self.inodes.close_handle(ino);
+            }
+        }
+    }
+
+    fn close_write_handle(&mut self, fh: u64) {
+        if let Some(handle) = self.write_handles.remove(&fh) {
+            self.inodes.close_handle(handle.ino);
+        }
     }
 
     pub(crate) fn refresh_child_records(&mut self, parent_path: &str) {

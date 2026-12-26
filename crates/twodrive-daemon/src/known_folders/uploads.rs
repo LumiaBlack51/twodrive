@@ -1,8 +1,9 @@
 use super::activity::ActivityEntry;
-use super::scan::{parent_cloud_path, should_skip_source};
-use super::state::{FileSnapshot, KnownFolderState, KnownFolderUploadJob};
-use std::fs;
-use std::path::PathBuf;
+use super::scan::{
+    configured_known_folders, matching_root, parent_cloud_path, should_skip, source_metadata,
+};
+use super::state::{FileSnapshot, KnownFolderRoot, KnownFolderState, KnownFolderUploadJob};
+use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -20,31 +21,45 @@ pub(super) fn retry_known_folder_uploads<B: CloudBackend>(
         state.rate_deferred = false;
         return Ok(());
     }
-    // Apply current exclusions to persisted work as well as new scans/events.
-    // This only retires local bookkeeping; source and cloud bytes are untouched.
-    let before = (state.files.len(), state.pending.len());
-    state
-        .pending
-        .retain(|local, _| !should_skip_source(std::path::Path::new(local), config));
-    state
-        .files
-        .retain(|local, _| !should_skip_source(std::path::Path::new(local), config));
-    state.prune_missing_pending();
-    if before != (state.files.len(), state.pending.len()) {
+    let roots = configured_known_folders(config, paths)?;
+    let mut paused = 0;
+    let mut jobs = Vec::new();
+    let mut retired = Vec::new();
+    for key @ (local, remote) in state.pending.keys() {
+        let path = Path::new(local);
+        // Do not even stat a stale source. Leave the job durable in case the
+        // original mapping is restored; a new target gets its own queue row.
+        let Some(root) = matching_root(&roots, path, remote) else {
+            paused += 1;
+            continue;
+        };
+        if should_skip(path.strip_prefix(&root.local)?, config) {
+            retired.push(key.clone());
+            continue;
+        }
+        match source_metadata(root, path) {
+            Ok(Some(metadata)) => jobs.push(KnownFolderUploadJob {
+                local_path: path.to_owned(),
+                remote_path: remote.clone(),
+                snapshot: FileSnapshot::from_metadata(&metadata),
+            }),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => retired.push(key.clone()),
+            _ => paused += 1,
+        }
+    }
+    if paused > 0 && paused != state.paused_count {
+        eprintln!(
+            "twodrive: paused {paused} known folder uploads; check source availability and destination mappings"
+        );
+    }
+    state.paused_count = paused;
+    if !retired.is_empty() {
+        for key in retired {
+            state.pending.remove(&key);
+            state.files.remove(&key);
+        }
         state.save(&paths.data_dir)?;
     }
-    let jobs = state
-        .pending
-        .iter()
-        .filter_map(|(local, pending)| {
-            let metadata = fs::metadata(local).ok()?;
-            Some(KnownFolderUploadJob {
-                local_path: PathBuf::from(local),
-                remote_path: pending.remote_path.clone(),
-                snapshot: FileSnapshot::from_metadata(&metadata),
-            })
-        })
-        .collect();
     state.rate_deferred = false;
     process_known_folder_uploads(paths, backend, db, config, jobs, state)
 }
@@ -57,7 +72,19 @@ pub(super) fn process_known_folder_uploads<B: CloudBackend>(
     mut jobs: Vec<KnownFolderUploadJob>,
     state: &mut KnownFolderState,
 ) -> anyhow::Result<()> {
-    jobs.retain(|job| !should_skip_source(&job.local_path, config));
+    if jobs.is_empty() {
+        return Ok(());
+    }
+    let roots = configured_known_folders(config, paths)?;
+    let mut seen = std::collections::HashSet::new();
+    jobs.retain(|job| {
+        seen.insert(job.key())
+            && matching_root(&roots, &job.local_path, &job.remote_path).is_some_and(|root| {
+                job.local_path
+                    .strip_prefix(&root.local)
+                    .is_ok_and(|relative| !should_skip(relative, config))
+            })
+    });
     if jobs.is_empty() {
         return Ok(());
     }
@@ -71,12 +98,13 @@ pub(super) fn process_known_folder_uploads<B: CloudBackend>(
         .map(|job| {
             let changed = state
                 .files
-                .get(job.local_path.to_string_lossy().as_ref())
+                .get(&job.key())
                 .is_some_and(|previous| previous != &job.snapshot);
             (job, changed)
         })
         .collect::<Vec<_>>();
     let jobs = Arc::new(Mutex::new(jobs.into_iter()));
+    let roots = &roots;
     let (result_tx, result_rx) = mpsc::channel();
     let concurrency = config.power.ac_upload_concurrency.max(1) as usize;
     thread::scope(|scope| -> anyhow::Result<()> {
@@ -104,7 +132,7 @@ pub(super) fn process_known_folder_uploads<B: CloudBackend>(
                         deferred.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         continue;
                     }
-                    let result = upload_known_folder_file(paths, backend, db, &job);
+                    let result = upload_known_folder_file(paths, backend, db, roots, &job);
                     let _ = result_tx.send((job, result));
                 }
             });
@@ -112,10 +140,9 @@ pub(super) fn process_known_folder_uploads<B: CloudBackend>(
         drop(result_tx);
 
         for (job, result) in result_rx {
-            let local_key = job.local_path.to_string_lossy().into_owned();
             match result {
                 Ok(_) => {
-                    state.complete_upload(local_key, job.snapshot)?;
+                    state.complete_upload(job.key(), job.snapshot)?;
                 }
                 Err(err) => {
                     eprintln!(
@@ -144,6 +171,7 @@ pub(super) fn upload_known_folder_file<B: CloudBackend>(
     paths: &AppPaths,
     backend: &B,
     db: &Database,
+    roots: &[KnownFolderRoot],
     job: &KnownFolderUploadJob,
 ) -> anyhow::Result<twodrive_core::MetadataEntry> {
     let local_path = &job.local_path;
@@ -161,7 +189,10 @@ pub(super) fn upload_known_folder_file<B: CloudBackend>(
         name,
         Some(snapshot.size),
     );
-    let before = fs::metadata(local_path)?;
+    let root = matching_root(roots, local_path, remote_path)
+        .ok_or_else(|| anyhow::anyhow!("known folder mapping changed"))?;
+    let before = source_metadata(root, local_path)?
+        .ok_or_else(|| anyhow::anyhow!("known folder source is no longer a regular file"))?;
     if FileSnapshot::from_metadata(&before) != *snapshot {
         anyhow::bail!("local file changed before upload started");
     }
@@ -186,7 +217,8 @@ pub(super) fn upload_known_folder_file<B: CloudBackend>(
     // The service has committed this version even if the visible file changed.
     // Retain its ETag so the queued successor can conditionally replace it.
     db.upsert_metadata(&uploaded)?;
-    let after = fs::metadata(local_path)?;
+    let after = source_metadata(root, local_path)?
+        .ok_or_else(|| anyhow::anyhow!("known folder source changed during upload"))?;
     let after_snapshot = FileSnapshot::from_metadata(&after);
     if after_snapshot != *snapshot {
         anyhow::bail!("local file changed while uploading");

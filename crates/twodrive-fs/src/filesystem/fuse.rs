@@ -35,6 +35,10 @@ impl<B: CloudBackend> Filesystem for TwoDriveFs<B> {
         }
     }
 
+    fn forget(&mut self, _req: &Request<'_>, ino: u64, nlookup: u64) {
+        self.inodes.forget(ino, nlookup);
+    }
+
     fn lookup(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
         let Some(parent_path) = self.inodes.path_for_ino(parent) else {
             reply.error(libc::ENOENT);
@@ -58,6 +62,7 @@ impl<B: CloudBackend> Filesystem for TwoDriveFs<B> {
                     && self.record_for_ino(ino).is_some()
                     && let Some(attr) = self.attr_for_ino(ino)
                 {
+                    self.inodes.remember_lookup(ino);
                     reply.entry(&attribute_ttl(&attr), &attr, 0);
                     return;
                 }
@@ -81,7 +86,10 @@ impl<B: CloudBackend> Filesystem for TwoDriveFs<B> {
             .unwrap_or_else(|| self.inodes.insert_or_update(record));
 
         match self.attr_for_ino(ino) {
-            Some(attr) => reply.entry(&attribute_ttl(&attr), &attr, 0),
+            Some(attr) => {
+                self.inodes.remember_lookup(ino);
+                reply.entry(&attribute_ttl(&attr), &attr, 0);
+            }
             None => reply.error(libc::ENOENT),
         }
     }
@@ -150,29 +158,10 @@ impl<B: CloudBackend> Filesystem for TwoDriveFs<B> {
     }
 
     fn opendir(&mut self, _req: &Request<'_>, ino: u64, _flags: i32, reply: ReplyOpen) {
-        let Some(path) = self.inodes.path_for_ino(ino).map(str::to_string) else {
-            reply.error(libc::ENOENT);
-            return;
-        };
-        self.refresh_child_records(&path);
-        let mut entries = vec![
-            (ino, FileType::Directory, ".".to_string()),
-            (
-                self.inodes.parent_ino(&path).unwrap_or(ROOT_INO),
-                FileType::Directory,
-                "..".to_string(),
-            ),
-        ];
-        entries.extend(
-            self.inodes
-                .children_for_ino(ino)
-                .into_iter()
-                .map(|(ino, record)| (ino, file_type(&record.metadata), record.metadata.name)),
-        );
-        let fh = self.next_fh;
-        self.next_fh += 1;
-        self.directory_handles.insert(fh, entries);
-        reply.opened(fh, 0);
+        match self.open_directory_handle(ino) {
+            Some(fh) => reply.opened(fh, 0),
+            None => reply.error(libc::ENOENT),
+        }
     }
 
     fn readdir(
@@ -207,7 +196,7 @@ impl<B: CloudBackend> Filesystem for TwoDriveFs<B> {
         _flags: i32,
         reply: ReplyEmpty,
     ) {
-        self.directory_handles.remove(&fh);
+        self.close_directory_handle(fh);
         reply.ok();
     }
 
@@ -259,6 +248,7 @@ impl<B: CloudBackend> Filesystem for TwoDriveFs<B> {
                     };
                     let fh = self.next_fh;
                     self.next_fh += 1;
+                    self.inodes.open_handle(ino);
                     self.read_handles.insert(
                         fh,
                         ReadHandle {
@@ -513,7 +503,7 @@ impl<B: CloudBackend> Filesystem for TwoDriveFs<B> {
             .get(&fh)
             .and_then(|handle| handle.unlinked.then_some(handle.cache_path.clone()));
         let result = self.queue_upload_handle(fh);
-        self.write_handles.remove(&fh);
+        self.close_write_handle(fh);
         if let Err(err) = self.db.finish_pending_releases() {
             eprintln!("twodrive: deferred release remains queued: {err:#}");
         }
@@ -541,7 +531,10 @@ impl<B: CloudBackend> Filesystem for TwoDriveFs<B> {
         reply: ReplyEntry,
     ) {
         match self.create_directory(parent, name, mode & !umask) {
-            Ok((_ino, attr)) => reply.entry(&TTL, &attr, 0),
+            Ok((ino, attr)) => {
+                self.inodes.remember_lookup(ino);
+                reply.entry(&TTL, &attr, 0);
+            }
             Err(err) => {
                 eprintln!("twodrive create directory error: {err:#}");
                 reply.error(libc::EIO);
@@ -668,7 +661,10 @@ impl<B: CloudBackend> Filesystem for TwoDriveFs<B> {
         reply: ReplyCreate,
     ) {
         match self.create_upload_with_mode(parent, name, flags, mode & !umask) {
-            Ok((_ino, fh, attr)) => reply.created(&attribute_ttl(&attr), &attr, 0, fh, 0),
+            Ok((ino, fh, attr)) => {
+                self.inodes.remember_lookup(ino);
+                reply.created(&attribute_ttl(&attr), &attr, 0, fh, 0);
+            }
             Err(err) => {
                 eprintln!("twodrive create upload error: {err:#}");
                 reply.error(libc::EIO);

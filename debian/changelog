@@ -1,3 +1,11 @@
+twodrive (0.2.35-1) unstable; urgency=high
+
+  * Check known-folder mappings before retrying uploads after restart.
+  * Keep incomplete writes local and retire unreferenced FUSE inodes.
+  * Refresh large folders in Nautilus and report failed sync commands.
+
+ -- Bai Lujia <198035981+LumiaBlack51@users.noreply.github.com>  Sat, 26 Dec 2026 11:06:05 +0800
+
 twodrive (0.2.34-1) unstable; urgency=medium
 
   * Add TwoDrive Share to Nautilus for OneDrive links and permissions.

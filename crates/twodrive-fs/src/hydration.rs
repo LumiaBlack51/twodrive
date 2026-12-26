@@ -58,8 +58,10 @@ pub(crate) fn hydrate_generation<B: CloudBackend>(
         anyhow::bail!("cannot hydrate a directory");
     }
     let _owner = db.lock_hydration(&record.metadata.remote_id)?;
-    check_download_generation(db, &record.metadata.remote_id, generation)?;
     let refreshed = db.get_by_remote_id(&record.metadata.remote_id)?;
+    // Recheck after selecting the cache. A replacement between these reads
+    // must invalidate an old deferred open before the cache fast path.
+    check_download_generation(db, &record.metadata.remote_id, generation)?;
     let record = refreshed.as_ref().unwrap_or(record);
 
     if has_existing_cache(record)
