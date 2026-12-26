@@ -734,6 +734,12 @@ impl WebDavBackend {
     }
 }
 
+/// Only this fixed error is surfaced by the bridge. Provider errors can
+/// contain paths and connection details and must not be returned verbatim.
+#[derive(Debug, thiserror::Error)]
+#[error("conditional writes require one quoted strong ETag")]
+pub(crate) struct StrongVersionRequired;
+
 fn strong_etag(etag: &str) -> anyhow::Result<&str> {
     ensure!(
         etag.starts_with('"')
@@ -742,7 +748,7 @@ fn strong_etag(etag: &str) -> anyhow::Result<&str> {
             && etag.as_bytes()[1..etag.len() - 1]
                 .iter()
                 .all(|b| matches!(b, 0x21 | 0x23..=0x7e | 0x80..=0xff)),
-        crate::provider::StrongVersionRequired
+        StrongVersionRequired
     );
     Ok(etag)
 }

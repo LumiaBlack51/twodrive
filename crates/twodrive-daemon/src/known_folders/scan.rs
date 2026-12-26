@@ -79,6 +79,11 @@ pub(super) fn sync_known_folder_paths<B: CloudBackend>(
             }
         }
     }
+    for root in roots.iter().filter(|r| ready.contains(r)) {
+        if pending.iter().any(|path| path.starts_with(&root.local)) {
+            state.retire_obsolete_scan_errors(root, config);
+        }
+    }
     process_known_folder_uploads(paths, backend, db, config, jobs, state)?;
     if removed {
         state.save(&paths.data_dir)
@@ -110,6 +115,7 @@ pub(super) fn sync_known_folder_root<B: CloudBackend>(
     }
     let mut jobs = Vec::new();
     collect_local_path(config, root, &root.local, state, &mut jobs)?;
+    state.retire_obsolete_scan_errors(root, config);
     process_known_folder_uploads(paths, backend, db, config, jobs, state)?;
     state.save_scan_progress(&paths.data_dir)
 }
@@ -150,6 +156,9 @@ pub(super) fn retry_failed_scans<B: CloudBackend>(
         return Ok(());
     }
     let ready = configured_known_folders(config, paths)?;
+    for root in roots.iter().filter(|r| ready.contains(r)) {
+        state.retire_obsolete_scan_errors(root, config);
+    }
     let mut jobs = Vec::new();
     for (root, path) in state.scan_errors.keys().cloned().collect::<Vec<_>>() {
         if !roots.contains(&root)
@@ -171,6 +180,45 @@ pub(super) fn retry_failed_scans<B: CloudBackend>(
 }
 
 impl KnownFolderState {
+    // Normal traversal never visits descendants of a removed, excluded or
+    // symlinked directory. Reconcile their diagnostics separately from uploads.
+    fn retire_obsolete_scan_errors(&mut self, root: &KnownFolderRoot, config: &Config) {
+        if self.scan_errors.is_empty() {
+            return;
+        }
+        let Ok(metadata) = fs::symlink_metadata(&root.local) else {
+            return;
+        };
+        if !metadata.is_dir() {
+            return;
+        }
+        let mut retired_baseline = false;
+        self.scan_errors.retain(|(mapping, path), baseline| {
+            if mapping != root {
+                return true;
+            }
+            let excluded = path
+                .strip_prefix(&root.local)
+                .is_ok_and(|relative| should_skip(relative, config));
+            let obsolete = excluded
+                || match descendant_entry(root, path, metadata.clone()) {
+                    Ok(None) => true,
+                    Err(err) => {
+                        matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+                    }
+                    Ok(Some(_)) => false,
+                };
+            if obsolete {
+                self.scan_errors_changed = true;
+                retired_baseline |= baseline.is_some();
+            }
+            !obsolete
+        });
+        if retired_baseline {
+            self.baseline_initialized = !self.scan_errors.values().any(Option::is_some);
+        }
+    }
+
     fn record_scan_error(
         &mut self,
         root: &KnownFolderRoot,
@@ -435,13 +483,23 @@ pub(super) fn source_entry(
     root: &KnownFolderRoot,
     path: &Path,
 ) -> std::io::Result<Option<fs::Metadata>> {
-    let mut current = root.local.clone();
-    let Ok(mut metadata) = fs::symlink_metadata(&current) else {
+    let Ok(metadata) = fs::symlink_metadata(&root.local) else {
         return Ok(None);
     };
     if !metadata.is_dir() {
         return Ok(None);
     }
+    descendant_entry(root, path, metadata)
+}
+
+// Unlike source_entry, None below a verified directory means the relative
+// path is outside the scan scope. Permission and other I/O errors propagate.
+fn descendant_entry(
+    root: &KnownFolderRoot,
+    path: &Path,
+    mut metadata: fs::Metadata,
+) -> std::io::Result<Option<fs::Metadata>> {
+    let mut current = root.local.clone();
     for part in path
         .strip_prefix(&root.local)
         .map_err(std::io::Error::other)?

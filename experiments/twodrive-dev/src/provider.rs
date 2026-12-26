@@ -61,12 +61,6 @@ impl Capabilities {
     }
 }
 
-/// Only this fixed error is surfaced by the bridge. Provider errors can
-/// contain paths and connection details and must not be returned verbatim.
-#[derive(Debug, thiserror::Error)]
-#[error("conditional writes require one quoted strong ETag")]
-pub(crate) struct StrongVersionRequired;
-
 pub trait Provider: CloudBackend {
     fn empty_directory_version_bound(
         &self,

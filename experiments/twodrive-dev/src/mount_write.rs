@@ -174,7 +174,7 @@ pub(crate) async fn handle(
     .await;
     let (status, body, invalidate) = match result {
         Ok((status, invalidate)) => (status, dav_server::body::Body::empty(), invalidate),
-        Err(error) if error.is::<crate::provider::StrongVersionRequired>() => (
+        Err(error) if error.is::<crate::webdav::StrongVersionRequired>() => (
             http::StatusCode::CONFLICT,
             dav_server::body::Body::from(
                 "服务器未提供可验证的强 ETag，已取消操作。已接收的编辑内容保留在本机恢复目录。",
