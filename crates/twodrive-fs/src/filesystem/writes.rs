@@ -598,14 +598,35 @@ impl<B: CloudBackend> TwoDriveFs<B> {
             checkpoint(ResizeStep::Synced)?;
         }
         let actual_size = check_identity()?;
+        let writer_open = self.write_handles.values().any(|handle| {
+            handle.record_remote_id == record.metadata.remote_id
+                && handle.cache_path == cache_path
+                && handle.changed
+                && !handle.uploaded
+                && !handle.unlinked
+        });
+        // A synced cache is still a failed save if publishing its metadata
+        // fails. Keep the cache and upload commit locks through failure handling.
         if let Err(err) = result.and_then(|()| {
             anyhow::ensure!(actual_size == size, "unexpected length after truncate");
-            Ok(())
+            self.db
+                .finish_path_resize(&record, &cache_path, actual_size, writer_open)
         }) {
+            let actual_size = check_identity()?;
             if actual_size == previous_len {
                 // No bytes changed. Restore the earlier revision, including
                 // an online-only item whose new zero cache failed to sync.
-                self.db.cancel_path_resize(&record, &cache_path)?;
+                let restored = self.db.cancel_path_resize(&record, &cache_path);
+                if fresh && restored.is_err() {
+                    // An attached empty cache would look like an interrupted
+                    // save at startup. Block it even if rollback also failed.
+                    self.db.mark_incomplete_write(
+                        &record.metadata.remote_id,
+                        &cache_path,
+                        Some(actual_size),
+                    )?;
+                }
+                restored?;
                 if fresh {
                     drop(file);
                     let _ = self.db.remove_unreferenced_cache(&cache_path);
@@ -625,15 +646,6 @@ impl<B: CloudBackend> TwoDriveFs<B> {
             }
             return Err(err);
         }
-        let writer_open = self.write_handles.values().any(|handle| {
-            handle.record_remote_id == record.metadata.remote_id
-                && handle.cache_path == cache_path
-                && handle.changed
-                && !handle.uploaded
-                && !handle.unlinked
-        });
-        self.db
-            .finish_path_resize(&record, &cache_path, actual_size, writer_open)?;
         #[cfg(test)]
         checkpoint(ResizeStep::Published)?;
         self.inodes.replace_size(ino, actual_size);

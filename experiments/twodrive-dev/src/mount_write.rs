@@ -174,6 +174,13 @@ pub(crate) async fn handle(
     .await;
     let (status, body, invalidate) = match result {
         Ok((status, invalidate)) => (status, dav_server::body::Body::empty(), invalidate),
+        Err(error) if error.is::<crate::provider::StrongVersionRequired>() => (
+            http::StatusCode::CONFLICT,
+            dav_server::body::Body::from(
+                "服务器未提供可验证的强 ETag，已取消操作。已接收的编辑内容保留在本机恢复目录。",
+            ),
+            true,
+        ),
         Err(_) => (
             http::StatusCode::CONFLICT,
             dav_server::body::Body::from(
@@ -264,22 +271,28 @@ impl Writer {
     pub(crate) fn version_changes(&self) -> u64 {
         self.observations().unwrap().changes()
     }
+    pub(crate) fn observation_generation(&self) -> anyhow::Result<u64> {
+        Ok(self.observations()?.generation)
+    }
+    #[cfg(test)]
     pub(crate) fn observe(&self, entry: &MetadataEntry) -> anyhow::Result<()> {
-        self.observe_many([entry], || true)
+        self.observe_many([entry], |_| true).map(|_| ())
     }
     pub(crate) fn observe_many<'a>(
         &self,
         entries: impl IntoIterator<Item = &'a MetadataEntry>,
-        current: impl FnOnce() -> bool,
-    ) -> anyhow::Result<()> {
+        current: impl FnOnce(u64) -> bool,
+    ) -> anyhow::Result<bool> {
         let mut seen = self.observations()?;
-        // A previously queued listing might now predate a completed mutation.
-        ensure!(current(), "目录已改变");
+        if !current(seen.generation) {
+            return Ok(false);
+        }
         #[cfg(test)]
         if let Some(before_save) = self.before_save.lock().unwrap().take() {
             before_save();
         }
-        seen.observe(entries)
+        seen.observe(entries)?;
+        Ok(true)
     }
     fn refresh_parents(&self, path: &str) -> anyhow::Result<()> {
         self.refresh_parents_many(&[path])
@@ -296,16 +309,24 @@ impl Writer {
                 if parent.is_empty() {
                     break;
                 }
-                if parents.insert(parent.to_owned())
-                    && let Some(m) = self.backend.get_metadata_by_path(parent)?
-                {
-                    ensure!(m.is_dir, "父目录类型改变");
-                    changes.push((parent.into(), Some(Version::from(&m))));
+                if parents.insert(parent.to_owned()) {
+                    // A confirmed child mutation has already been persisted.
+                    // Retry only the failed read. If still unavailable, retain
+                    // the old parent baseline and keep checking other parents.
+                    let lookup = || self.backend.get_metadata_by_path(parent);
+                    if let Ok(Some(m)) = lookup().or_else(|_| lookup())
+                        && m.is_dir
+                    {
+                        changes.push((parent.into(), Some(Version::from(&m))));
+                    }
                 }
                 current = parent;
             }
         }
-        self.observations()?.change(changes)
+        if !changes.is_empty() {
+            self.observations()?.change(changes)?;
+        }
+        Ok(())
     }
     fn expected(&self, path: &str) -> anyhow::Result<Option<MetadataEntry>> {
         valid_path(path)?;
@@ -326,6 +347,13 @@ impl Writer {
     pub(crate) fn spool(&self, path: &str) -> anyhow::Result<(String, File)> {
         valid_path(path)?;
         ensure!(path != "/", "不能写入挂载根目录");
+        // Reject known conflicts before reserving recovery space for a
+        // request that cannot be queued.
+        if let Some(locks) = &self.editor_locks
+            && editor_locks::matches(path)
+        {
+            locks.check_before_receiving(path)?;
+        }
         let status = recovery_status(&self.state.dir)?;
         ensure!(
             status["files"].as_u64().unwrap_or(0) < 16,
@@ -414,10 +442,9 @@ impl Writer {
             .map_err(|_| anyhow::anyhow!("写入锁不可用"))?;
         ensure!(self.expected(path)?.is_none(), "目标已存在");
         let m = self.backend.create_folder(path)?;
-        self.refresh_parents(path)?;
         self.observations()?
             .change([(path.into(), Some(Version::from(&m)))])?;
-        Ok(())
+        self.refresh_parents(path)
     }
     pub(crate) fn delete(&self, path: &str) -> anyhow::Result<bool> {
         self.backend.check_local_write()?;
@@ -444,9 +471,9 @@ impl Writer {
                 "请先处理目录内文件，再删除空目录"
             );
         }
-        self.backend.delete(&m.remote_id)?;
-        self.refresh_parents(path)?;
+        self.backend.delete_checked(&m)?;
         self.observations()?.change([(path.into(), None)])?;
+        self.refresh_parents(path)?;
         Ok(false)
     }
     fn delete_editor_version(&self, path: &str, id: &str, etag: &str) -> anyhow::Result<()> {
@@ -459,10 +486,12 @@ impl Writer {
                 !current.is_dir && current.remote_id == id && current.etag == etag,
                 "云端锁已改变，未删除其他编辑器的锁"
             );
-            self.backend.delete(id)?;
+            self.backend.delete_checked(&current)?;
+            self.observations()?.change([(path.into(), None)])?;
             self.refresh_parents(path)?;
+        } else {
+            self.observations()?.change([(path.into(), None)])?;
         }
-        self.observations()?.change([(path.into(), None)])?;
         Ok(())
     }
     pub(crate) fn rename(&self, path: &str, to: &str) -> anyhow::Result<()> {
@@ -509,7 +538,8 @@ impl Writer {
             &observed.etag,
             observed.directory,
         )?;
-        self.refresh_parents_many(&[path, to])?;
-        self.observations()?.rename(path, to, Version::from(&next))
+        self.observations()?
+            .rename(path, to, Version::from(&next))?;
+        self.refresh_parents_many(&[path, to])
     }
 }

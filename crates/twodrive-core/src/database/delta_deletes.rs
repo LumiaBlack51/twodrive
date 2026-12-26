@@ -1,7 +1,7 @@
 //! Incoming deletion notices are not outgoing unlink requests. Keep a
 //! contested notice on its local owner until a later sync can recheck it.
 use super::{Database, row_to_record};
-use crate::FileRecord;
+use crate::{FileRecord, FileState};
 use rusqlite::{TransactionBehavior, params};
 
 // Only a settled generation can be detached. A directory with live children
@@ -103,6 +103,16 @@ impl Database {
                 ],
             )?
         };
+        // The conditional delete checked this exact path, state, size and
+        // cloud binding. Never retire a deferred or cancelled notice.
+        if changed == 1
+            && !matches!(notice, Notice::ConfirmedPresent)
+            && !meta.is_dir
+            && matches!(observed.state, FileState::Cached | FileState::Pinned)
+            && let Some(path) = &observed.cache_path
+        {
+            super::metadata::retire_clean_cache(&tx, path, meta.size)?;
+        }
         if changed == 0 && !replay {
             // Keep the notice durable before advancing the cursor. An explicit
             // unlink, conflict recovery or rebind may already have retired it.

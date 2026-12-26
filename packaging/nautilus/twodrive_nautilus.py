@@ -37,7 +37,7 @@ POLL_IN_PROGRESS = False
 POLL_QUEUED = False
 PATH_CACHE = {}
 PATH_CACHE_TTL = 10.0
-PENDING_PATHS = {}
+PENDING_PATHS = OrderedDict()
 PATH_READ_IN_PROGRESS = False
 PATH_READ_QUEUED = False
 STATE_LOCK = threading.Lock()
@@ -178,8 +178,6 @@ def cloud_path(file_info):
     if cached and time.monotonic() - cached[0] < PATH_CACHE_TTL:
         return cached[1]
     PENDING_PATHS[path] = file_info
-    if len(PENDING_PATHS) > MAX_TRACKED_FILES:
-        PENDING_PATHS.pop(next(iter(PENDING_PATHS)))
     queue_path_read()
     return None
 
@@ -195,8 +193,11 @@ def queue_path_read():
 def resolve_pending_paths():
     global PATH_READ_QUEUED, PATH_READ_IN_PROGRESS
     PATH_READ_QUEUED = False
-    pending = dict(PENDING_PATHS)
-    PENDING_PATHS.clear()
+    # Bound each helper request, not the number of first visits awaiting it.
+    pending = {}
+    while PENDING_PATHS and len(pending) < MAX_TRACKED_FILES:
+        path, file_info = PENDING_PATHS.popitem(last=False)
+        pending[path] = file_info
     if not pending:
         return False
     PATH_READ_IN_PROGRESS = True

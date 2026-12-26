@@ -101,6 +101,22 @@ impl EditorLocks {
             jobs: Mutex::new(jobs),
         }))
     }
+    fn check_conflict(jobs: &[Job], path: &str) -> anyhow::Result<()> {
+        ensure!(
+            !jobs
+                .iter()
+                .any(|j| j.path == path && j.phase == Phase::Failed),
+            "同名临时锁有未解决的冲突，请先检查恢复内容"
+        );
+        Ok(())
+    }
+    pub(crate) fn check_before_receiving(&self, path: &str) -> anyhow::Result<()> {
+        let jobs = self
+            .jobs
+            .lock()
+            .map_err(|_| anyhow::anyhow!("临时锁队列不可用"))?;
+        Self::check_conflict(&jobs, path)
+    }
     pub(crate) fn put(
         &self,
         writer: &Writer,
@@ -121,6 +137,9 @@ impl EditorLocks {
             .jobs
             .lock()
             .map_err(|_| anyhow::anyhow!("临时锁队列不可用"))?;
+        // The previous operation could have failed while the request body
+        // was arriving. Recheck while publishing this generation.
+        Self::check_conflict(&jobs, path)?;
         ensure!(jobs.len() < 128, "临时锁队列已满，请先处理恢复内容");
         ensure!(
             !remote_exists || jobs.iter().any(|j| j.path == path),
@@ -192,6 +211,9 @@ impl EditorLocks {
             .map_err(|_| anyhow::anyhow!("临时锁队列不可用"))?;
         let mut next = jobs.clone();
         let Some(job) = next.iter_mut().find(|j| j.path == path && j.visible) else {
+            // Never forward a repeated unlink of a failed local lock to
+            // the other editor's cloud object.
+            Self::check_conflict(&jobs, path)?;
             return Ok(false);
         };
         job.visible = false;
@@ -207,8 +229,12 @@ impl EditorLocks {
                 .map_err(|_| anyhow::anyhow!("临时锁队列不可用"))?;
             let mut seen = HashSet::new();
             let index = jobs.iter().position(|j| {
-                seen.insert(j.path.clone())
-                    && (j.phase == Phase::Pending || j.phase == Phase::Uploaded && !j.visible)
+                // Cancellation of a never-sent lock is purely local. Older
+                // clients could leave it behind a failed generation forever.
+                let first = seen.insert(j.path.clone());
+                (j.phase == Phase::Pending && !j.visible && j.remote.is_none())
+                    || (first
+                        && (j.phase == Phase::Pending || j.phase == Phase::Uploaded && !j.visible))
             });
             let Some(index) = index else { return Ok(false) };
             if jobs[index].phase == Phase::Pending && !jobs[index].visible {

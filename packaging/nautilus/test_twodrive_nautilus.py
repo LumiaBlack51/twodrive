@@ -241,7 +241,8 @@ class RefreshQueueTests(unittest.TestCase):
         patch.object(EXTENSION, "POLL_IN_PROGRESS", False).start()
         patch.object(EXTENSION, "start_refresh_timer", lambda: None).start()
         patch.object(EXTENSION, "log", lambda message: None).start()
-        patch.object(EXTENSION, "cloud_path", lambda info: info.path).start()
+        self.fake_cloud_path = patch.object(EXTENSION, "cloud_path", lambda info: info.path)
+        self.fake_cloud_path.start()
         patch.object(EXTENSION.time, "monotonic", lambda: self.now).start()
         patch.object(EXTENSION.GLib, "idle_add", self.idle.append).start()
         patch.object(EXTENSION, "read_states_async",
@@ -260,13 +261,53 @@ class RefreshQueueTests(unittest.TestCase):
             if self.idle:
                 self.assertFalse(self.idle.pop(0)())
             if not self.reads:
-                self.assertFalse(self.idle)
+                if self.idle:
+                    continue
                 return
             self.assertEqual(len(self.reads), 1)
             paths, callback = self.reads.pop()
             self.assertLessEqual(len(paths), EXTENSION.MAX_TRACKED_FILES)
             callback(dict.fromkeys(paths, "cached"))
         self.fail("state reads did not drain")
+
+    def test_shortcut_burst_resolves_all_paths_before_limiting_polling(self):
+        self.fake_cloud_path.stop()
+        batches = []
+        with tempfile.TemporaryDirectory() as directory:
+            mount = Path(directory) / "drive"
+            (mount / "books").mkdir(parents=True)
+            link = Path(directory) / "shortcut"
+            link.symlink_to(mount / "books", target_is_directory=True)
+            patch.object(EXTENSION, "mount_dir", lambda: str(mount)).start()
+            patch.object(EXTENSION, "PATH_READ_QUEUED", False).start()
+            patch.object(EXTENSION, "PATH_READ_IN_PROGRESS", False).start()
+            for cache in (EXTENSION.PATH_CACHE, EXTENSION.PENDING_PATHS):
+                patch.dict(cache, {}, clear=True).start()
+
+            def resolve(paths, callback, operation):
+                self.assertEqual(operation, "--resolve-paths")
+                batches.append(len(paths))
+                callback({p: EXTENSION.cloud_path_from_local_path(p) for p in paths})
+
+            patch.object(EXTENSION, "read_helper_async", resolve).start()
+
+            def visit(path):
+                info = types.SimpleNamespace()
+                info.get_location = lambda: types.SimpleNamespace(get_path=lambda: path)
+                info.add_emblem = lambda badge: self.badges.update({path: badge})
+                info.invalidate_extension_info = lambda: self.provider.update_file_info(info)
+                self.provider.update_file_info(info)
+
+            for index in range(1001):
+                visit(str(link / str(index)))
+            visit(str(link / "0"))
+            self.drain()
+            self.assertEqual(len(self.badges), 1001)
+            self.assertEqual(batches, [500, 500, 1])
+            self.assertEqual(set(self.badges.values()), {"emblem-twodrive-synced"})
+            self.assertEqual(len(EXTENSION.TRACKED_FILES), 500)
+            self.assertFalse(EXTENSION.PENDING_PATHS)
+            self.assertFalse(EXTENSION.PATH_READ_IN_PROGRESS)
 
     def test_first_visit_larger_than_tracking_window_refreshes_every_file(self):
         for index in range(1000):
