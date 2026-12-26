@@ -454,45 +454,59 @@ impl Database {
             .ok_or_else(|| anyhow::anyhow!("local replacement disappeared"))
     }
 
+    fn pending_metadata_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PendingMetadataOperation> {
+        let kind = match row.get::<_, String>(1)?.as_str() {
+            "create_folder" => PendingMetadataKind::CreateFolder,
+            "move" => PendingMetadataKind::Move,
+            _ => return Err(rusqlite::Error::InvalidQuery),
+        };
+        Ok(PendingMetadataOperation {
+            local_id: row.get(0)?,
+            kind,
+            path: row.get(2)?,
+            queued_unix: row.get(3)?,
+        })
+    }
+
     pub fn pending_metadata_operation(
         &self,
         local_id: &str,
     ) -> anyhow::Result<Option<PendingMetadataOperation>> {
-        let conn = self.connect()?;
-        Ok(conn
-            .query_row(
-                "SELECT local_id, kind, path, queued_unix FROM pending_metadata_operations WHERE local_id = ?1",
-                params![local_id],
-                |row| {
-                    let kind: String = row.get(1)?;
-                    let kind = match kind.as_str() {
-                        "create_folder" => PendingMetadataKind::CreateFolder,
-                        "move" => PendingMetadataKind::Move,
-                        _ => return Err(rusqlite::Error::InvalidQuery),
-                    };
-                    Ok(PendingMetadataOperation {
-                        local_id: row.get(0)?,
-                        kind,
-                        path: row.get(2)?,
-                        queued_unix: row.get(3)?,
-                    })
-                },
-            )
-            .optional()?)
+        Ok(self.connect()?.query_row(
+            "SELECT local_id, kind, path, queued_unix FROM pending_metadata_operations WHERE local_id = ?1",
+            params![local_id],
+            Self::pending_metadata_row,
+        ).optional()?)
     }
 
     pub fn pending_metadata_operations(&self) -> anyhow::Result<Vec<PendingMetadataOperation>> {
         let conn = self.connect()?;
         let mut stmt = conn.prepare(
-            "SELECT local_id FROM pending_metadata_operations ORDER BY queued_unix, local_id",
+            "SELECT local_id, kind, path, queued_unix FROM pending_metadata_operations ORDER BY queued_unix, local_id",
         )?;
-        let ids = stmt
-            .query_map([], |row| row.get::<_, String>(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        drop(stmt);
-        ids.into_iter()
-            .filter_map(|local_id| self.pending_metadata_operation(&local_id).transpose())
-            .collect()
+        Ok(stmt
+            .query_map([], Self::pending_metadata_row)?
+            .collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// Only wake work below the acknowledged directory. A directory move can
+    /// unblock deep writes through intermediate folders with no work of their own.
+    pub fn uploads_below_directory(&self, path: &str) -> anyhow::Result<Vec<String>> {
+        let path = normalize_cloud_path(path);
+        let stem = path.trim_end_matches('/');
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT remote_id FROM files f
+             WHERE path >= ?1 AND path < ?2 AND path <> '/'
+             AND (state IN ('dirty','uploading','conflict')
+                  OR EXISTS (SELECT 1 FROM pending_metadata_operations WHERE local_id = f.remote_id))
+             ORDER BY path",
+        )?;
+        Ok(stmt
+            .query_map(params![format!("{stem}/"), format!("{stem}0")], |row| {
+                row.get(0)
+            })?
+            .collect::<Result<Vec<_>, _>>()?)
     }
 
     pub fn complete_metadata_operation(

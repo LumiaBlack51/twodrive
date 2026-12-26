@@ -192,22 +192,45 @@ pub(crate) fn run_upload_worker<B: CloudBackend>(
         {
             continue;
         }
+        let mut acknowledged = None;
         {
             let item_lock = item_sync_lock(&remote_id);
             let Ok(_item_guard) = item_lock.lock() else {
                 continue;
             };
-            if let Ok(Some(operation)) = db.pending_metadata_operation(&remote_id)
-                && let Err(err) = recover_pending_metadata_record(&db, backend.as_ref(), &operation)
-            {
-                eprintln!(
-                    "twodrive: queued metadata operation failed for {}: {err:#}",
-                    operation.path
-                );
-                continue;
+            if let Ok(Some(operation)) = db.pending_metadata_operation(&remote_id) {
+                match recover_pending_metadata_record(&db, backend.as_ref(), &operation) {
+                    Ok(true) => acknowledged = Some(operation.path),
+                    Ok(false) => {}
+                    Err(err) => {
+                        eprintln!(
+                            "twodrive: queued metadata operation failed for {}: {err:#}",
+                            operation.path
+                        );
+                        continue;
+                    }
+                }
             }
         }
-        if let Ok(Some(record)) = db.get_by_remote_id(&remote_id)
+        let current = db.get_by_remote_id(&remote_id);
+        if let Some(path) = acknowledged
+            && let Ok(Some(record)) = &current
+            && record.metadata.is_dir
+            && record.metadata.path == path
+        {
+            // A faster worker may have yielded to this parent and already
+            // consumed its only command. Send through the normal deduplicating
+            // queue, after releasing the parent lock. Never spin on a refusal.
+            match db.uploads_below_directory(&path) {
+                Ok(ids) => {
+                    for id in ids {
+                        let _ = queue.send(UploadCommand::Upload(id));
+                    }
+                }
+                Err(_) => eprintln!("twodrive: deferred child uploads await recovery"),
+            }
+        }
+        if let Ok(Some(record)) = current
             && !record.metadata.is_dir
             && record.effective_pinned()
             && !record.cache_path.as_deref().is_some_and(Path::exists)
