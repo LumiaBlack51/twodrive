@@ -16,6 +16,9 @@ pub enum FileState {
     /// Durable local bytes excluded from cloud uploads. Never evict as a cache.
     LocalOnly,
     Writing,
+    /// A cache write returned an error. Keep the partial bytes local until
+    /// an explicit reset or replacement starts a new document.
+    Incomplete,
     Dirty,
     Uploading,
     Conflict,
@@ -31,6 +34,7 @@ impl FileState {
             Self::Pinned => "pinned",
             Self::LocalOnly => "local_only",
             Self::Writing => "writing",
+            Self::Incomplete => "incomplete",
             Self::Dirty => "dirty",
             Self::Uploading => "uploading",
             Self::Conflict => "conflict",
@@ -56,6 +60,7 @@ impl FromStr for FileState {
             "pinned" => Ok(Self::Pinned),
             "local_only" => Ok(Self::LocalOnly),
             "writing" => Ok(Self::Writing),
+            "incomplete" => Ok(Self::Incomplete),
             "dirty" => Ok(Self::Dirty),
             "uploading" => Ok(Self::Uploading),
             "conflict" => Ok(Self::Conflict),

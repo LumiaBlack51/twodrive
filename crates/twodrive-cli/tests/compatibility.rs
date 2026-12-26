@@ -112,7 +112,13 @@ fn unpin_command_cancels_inherited_policy_without_releasing_cache() {
 #[test]
 fn mock_commands_preserve_desktop_protocol_and_persistent_pin_state() {
     let sandbox = Sandbox::new();
-    assert!(sandbox.run(&["init-mock"]).status.success());
+    let init = sandbox.run(&["init-mock"]);
+    assert!(
+        init.status.success(),
+        "init-mock exited with {}: {}",
+        init.status,
+        String::from_utf8_lossy(&init.stderr)
+    );
     let state = |path: &str| {
         let output = sandbox.run(&["status-path", path]);
         assert!(output.status.success());

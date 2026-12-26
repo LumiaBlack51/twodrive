@@ -1,6 +1,8 @@
 use super::activity::unique_suffix;
 use super::scan::baseline_known_folder_path;
-use super::state::{FileSnapshot, KnownFolderRoot, KnownFolderUploadJob, PendingKnownFolderUpload};
+use super::state::{
+    FileSnapshot, KnownFolderRoot, KnownFolderUploadJob, LegacyState, PendingKnownFolderUpload,
+};
 use super::uploads::process_known_folder_uploads;
 use super::*;
 use std::fs;
@@ -17,6 +19,7 @@ use twodrive_core::{FileRecord, MetadataEntry};
 struct DelayedBackend {
     inner: MockBackend,
     active: AtomicUsize,
+    attempts: AtomicUsize,
     max_active: AtomicUsize,
     slow_release: Option<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
 }
@@ -26,6 +29,7 @@ impl DelayedBackend {
         Self {
             inner: MockBackend::new(),
             active: AtomicUsize::new(0),
+            attempts: AtomicUsize::new(0),
             max_active: AtomicUsize::new(0),
             slow_release: None,
         }
@@ -57,6 +61,7 @@ impl CloudBackend for DelayedBackend {
         if_match: Option<&str>,
         on_progress: &mut dyn FnMut(u64, u64) -> anyhow::Result<()>,
     ) -> anyhow::Result<MetadataEntry> {
+        self.attempts.fetch_add(1, Ordering::SeqCst);
         let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
         self.max_active.fetch_max(active, Ordering::SeqCst);
         if path.contains("slow")
@@ -138,15 +143,19 @@ fn restart_retries_changed_backup_without_caching_or_propagating_deletion() {
     fs::write(&file, b"old").unwrap();
     let mut state = KnownFolderState::default();
     state.pending.insert(
-        file.to_string_lossy().into_owned(),
-        PendingKnownFolderUpload {
-            remote_path: "/Pictures/photo.bin".into(),
-            snapshot: FileSnapshot::from_metadata(&fs::metadata(&file).unwrap()),
-        },
+        (
+            file.to_string_lossy().into_owned(),
+            "/Pictures/photo.bin".into(),
+        ),
+        FileSnapshot::from_metadata(&fs::metadata(&file).unwrap()),
     );
     state.save(&paths.data_dir).unwrap();
     fs::write(&file, b"new content after interruption").unwrap();
-    let mut state = KnownFolderState::load(&paths.data_dir).unwrap();
+    let mut state = KnownFolderState::load(
+        &paths.data_dir,
+        &configured_known_folders(&config, &paths).unwrap(),
+    )
+    .unwrap();
     retry_known_folder_uploads(&paths, &backend, &db, &config, &mut state).unwrap();
     assert!(state.pending.is_empty());
     let record = db.get_by_path("/Pictures/photo.bin").unwrap().unwrap();
@@ -184,23 +193,18 @@ fn restart_retries_changed_backup_without_caching_or_propagating_deletion() {
 fn known_folder_state_persists_pending_uploads() {
     let (root, paths) = test_paths("pending-state");
     let mut state = KnownFolderState::default();
+    let key = ("/local/a.txt".to_string(), "/remote/a.txt".to_string());
     state.pending.insert(
-        "/local/a.txt".to_string(),
-        PendingKnownFolderUpload {
-            remote_path: "/remote/a.txt".to_string(),
-            snapshot: FileSnapshot {
-                size: 12,
-                modified_unix: 34,
-                modified_nanos: 0,
-            },
+        key.clone(),
+        FileSnapshot {
+            size: 12,
+            modified_unix: 34,
+            modified_nanos: 0,
         },
     );
     state.save(&paths.data_dir).unwrap();
-
-    let loaded = KnownFolderState::load(&paths.data_dir).unwrap();
-    let pending = loaded.pending.get("/local/a.txt").unwrap();
-    assert_eq!(pending.remote_path, "/remote/a.txt");
-    assert_eq!(pending.snapshot.size, 12);
+    let loaded = KnownFolderState::load(&paths.data_dir, &[]).unwrap();
+    assert_eq!(loaded.pending.get(&key).unwrap().size, 12);
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -243,33 +247,30 @@ fn mount_source_is_not_uploaded_into_itself() {
 #[test]
 fn missing_pending_known_folder_file_is_pruned() {
     let (root, paths) = test_paths("missing-pending");
-    let missing = root.join("no-longer-present.txt");
-    let key = missing.to_string_lossy().into_owned();
+    paths.ensure().unwrap();
+    let source = root.join("source");
+    fs::create_dir(&source).unwrap();
+    let config = source_config(&source, "/Known");
+    let db = Database::new(paths.db_path.clone());
+    db.init().unwrap();
+    let missing = source.join("no-longer-present.txt");
+    let key = (
+        missing.to_string_lossy().into_owned(),
+        "/Known/no-longer-present.txt".into(),
+    );
     let mut state = KnownFolderState::default();
-    state.files.insert(
-        key.clone(),
-        FileSnapshot {
-            size: 5,
-            modified_unix: 10,
-            modified_nanos: 0,
-        },
-    );
-    state.pending.insert(
-        key.clone(),
-        PendingKnownFolderUpload {
-            remote_path: "/Known/no-longer-present.txt".to_string(),
-            snapshot: FileSnapshot {
-                size: 5,
-                modified_unix: 10,
-                modified_nanos: 0,
-            },
-        },
-    );
-
-    assert_eq!(state.prune_missing_pending(), 1);
+    let snapshot = FileSnapshot {
+        size: 5,
+        modified_unix: 10,
+        modified_nanos: 0,
+    };
+    state.files.insert(key.clone(), snapshot.clone());
+    state.pending.insert(key.clone(), snapshot);
+    state.save(&paths.data_dir).unwrap();
+    retry_known_folder_uploads(&paths, &MockBackend::new(), &db, &config, &mut state).unwrap();
     assert!(!state.pending.contains_key(&key));
     assert!(!state.files.contains_key(&key));
-    fs::remove_dir_all(paths.data_dir.parent().unwrap()).unwrap_or(());
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -290,18 +291,36 @@ fn first_start_baseline_preserves_tracked_snapshots_and_adds_history() {
         modified_unix: 4,
         modified_nanos: 0,
     };
-    state
-        .files
-        .insert(tracked.to_string_lossy().into_owned(), old_snapshot.clone());
+    state.files.insert(
+        (
+            tracked.to_string_lossy().into_owned(),
+            "/Test/tracked.txt".into(),
+        ),
+        old_snapshot.clone(),
+    );
 
-    baseline_known_folder_path(&config, &source, &mut state).unwrap();
+    baseline_known_folder_path(
+        &config,
+        &KnownFolderRoot {
+            local: source,
+            remote: "/Test".into(),
+        },
+        &mut state,
+    )
+    .unwrap();
 
     assert_eq!(
-        state.files.get(&tracked.to_string_lossy().into_owned()),
+        state.files.get(&(
+            tracked.to_string_lossy().into_owned(),
+            "/Test/tracked.txt".into()
+        )),
         Some(&old_snapshot)
     );
     assert_eq!(
-        state.files.get(&historical.to_string_lossy().into_owned()),
+        state.files.get(&(
+            historical.to_string_lossy().into_owned(),
+            "/Test/historical.txt".into()
+        )),
         Some(&FileSnapshot::from_metadata(
             &fs::metadata(&historical).unwrap()
         ))
@@ -385,12 +404,18 @@ fn completed_known_folder_job_is_persisted_while_slower_job_runs() {
             .map(|()| state)
     });
 
-    let fast_key = fast_path.to_string_lossy().into_owned();
-    let slow_key = slow_path.to_string_lossy().into_owned();
+    let fast_key = (
+        fast_path.to_string_lossy().into_owned(),
+        "/Parallel/fast.txt".into(),
+    );
+    let slow_key = (
+        slow_path.to_string_lossy().into_owned(),
+        "/Parallel/slow.txt".into(),
+    );
     let mut observed_incremental_commit = false;
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while std::time::Instant::now() < deadline {
-        if let Ok(state) = KnownFolderState::load(&paths.data_dir)
+        if let Ok(state) = KnownFolderState::load(&paths.data_dir, &[])
             && state.files.contains_key(&fast_key)
             && !state.pending.contains_key(&fast_key)
             && state.pending.contains_key(&slow_key)
@@ -423,7 +448,7 @@ fn dependency_subtree_is_excluded_from_scan_events_and_old_queue() {
     fs::write(&dependency, b"dependency").unwrap();
     let source_file = source.join("app/index.js");
     fs::write(&source_file, b"source").unwrap();
-    let config = Config::default();
+    let config = source_config(&source, "/Code");
     let mapping = KnownFolderRoot {
         local: source,
         remote: "/Code".into(),
@@ -448,11 +473,11 @@ fn dependency_subtree_is_excluded_from_scan_events_and_old_queue() {
     ));
     let snapshot = FileSnapshot::from_metadata(&fs::metadata(&dependency).unwrap());
     state.pending.insert(
-        dependency.to_string_lossy().into_owned(),
-        PendingKnownFolderUpload {
-            remote_path: "/Code/app/node_modules/pkg/index.js".into(),
-            snapshot,
-        },
+        (
+            dependency.to_string_lossy().into_owned(),
+            "/Code/app/node_modules/pkg/index.js".into(),
+        ),
+        snapshot,
     );
     state.save(&paths.data_dir).unwrap();
     let db = Database::new(paths.db_path.clone());
@@ -565,9 +590,9 @@ fn existing_remote_directory_is_resolved_once_and_file_is_rejected() {
 fn legacy_state_migration_and_incremental_completion_preserve_unrelated_rows() {
     let (root, paths) = test_paths("state-migration");
     paths.ensure().unwrap();
-    let mut legacy = KnownFolderState {
+    let mut legacy = LegacyState {
         baseline_initialized: true,
-        ..KnownFolderState::default()
+        ..LegacyState::default()
     };
     for index in 0..1000 {
         legacy.files.insert(
@@ -594,9 +619,10 @@ fn legacy_state_migration_and_incremental_completion_preserve_unrelated_rows() {
     );
     let original = serde_json::to_vec(&legacy).unwrap();
     fs::write(paths.data_dir.join("known-folders-state.json"), &original).unwrap();
-    let mut state = KnownFolderState::load(&paths.data_dir).unwrap();
+    let mut state = KnownFolderState::load(&paths.data_dir, &[]).unwrap();
     assert!(state.baseline_initialized);
     assert_eq!(state.files.len(), 1000);
+    let local = (local, "/remote/new".into());
     let before = state.storage.as_ref().unwrap().total_changes();
     state
         .complete_upload(local.clone(), snapshot.clone())
@@ -611,7 +637,7 @@ fn legacy_state_migration_and_incremental_completion_preserve_unrelated_rows() {
         original
     );
     drop(state);
-    let state = KnownFolderState::load(&paths.data_dir).unwrap();
+    let state = KnownFolderState::load(&paths.data_dir, &[]).unwrap();
     assert_eq!(state.files.get(&local), Some(&snapshot));
     assert!(state.pending.is_empty());
     assert_eq!(state.files.len(), 1001);
@@ -626,14 +652,16 @@ fn rate_limited_uploads_survive_restart_and_retry_latest_source() {
     let db = Database::new(paths.db_path.clone());
     db.init().unwrap();
     let backend = MockBackend::new();
-    let mut config = source_config(&root, "/Downloads/project");
+    let source = root.join("source");
+    fs::create_dir(&source).unwrap();
+    let mut config = source_config(&source, "/Downloads/project");
     config.known_folders.max_project_uploads_per_window = 2;
     let mut state = KnownFolderState::default();
     config.known_folders.upload_rate_roots = vec![root.to_string_lossy().into_owned()];
     for generation in 0..3 {
         let mut jobs = Vec::new();
         for index in 0..4 {
-            let local = root.join(format!("{index}.txt"));
+            let local = source.join(format!("{index}.txt"));
             fs::write(&local, vec![b'a'; 8 + generation]).unwrap();
             jobs.push(KnownFolderUploadJob {
                 snapshot: FileSnapshot::from_metadata(&fs::metadata(&local).unwrap()),
@@ -652,7 +680,7 @@ fn rate_limited_uploads_survive_restart_and_retry_latest_source() {
     assert_eq!(state.files.len(), 4);
     assert_eq!(state.pending.len(), 2);
     assert_eq!(
-        KnownFolderState::load(&paths.data_dir)
+        KnownFolderState::load(&paths.data_dir, &[])
             .unwrap()
             .pending
             .len(),
@@ -662,13 +690,17 @@ fn rate_limited_uploads_survive_restart_and_retry_latest_source() {
         .pending
         .iter()
         .next()
-        .map(|(local, p)| (local.clone(), p.remote_path.clone()))
+        .map(|(key, _)| key.clone())
         .unwrap();
     fs::write(&local, b"latest contents while deferred").unwrap();
     // Reload the durable queue rather than depending on runner disk speed and
     // a one-second wall-clock window. Sliding expiry is tested with virtual time.
     drop(state);
-    let mut state = KnownFolderState::load(&paths.data_dir).unwrap();
+    let mut state = KnownFolderState::load(
+        &paths.data_dir,
+        &configured_known_folders(&config, &paths).unwrap(),
+    )
+    .unwrap();
     retry_known_folder_uploads(&paths, &backend, &db, &config, &mut state).unwrap();
     assert!(state.pending.is_empty());
     let uploaded = backend.get_metadata_by_path(&remote).unwrap().unwrap();
@@ -771,7 +803,7 @@ fn regex_filename_is_excluded_from_scan_events_and_old_queue() {
     fs::write(&dependency, b"dependency").unwrap();
     let source_file = source.join("app/index.js");
     fs::write(&source_file, b"source").unwrap();
-    let mut config = Config::default();
+    let mut config = source_config(&source, "/Code");
     config.sync.exclude_name_regexes =
         twodrive_core::NameExclusions::new(vec![r"(?i)\.scratch$".into()]).unwrap();
     let mapping = KnownFolderRoot {
@@ -798,11 +830,11 @@ fn regex_filename_is_excluded_from_scan_events_and_old_queue() {
     ));
     let snapshot = FileSnapshot::from_metadata(&fs::metadata(&dependency).unwrap());
     state.pending.insert(
-        dependency.to_string_lossy().into_owned(),
-        PendingKnownFolderUpload {
-            remote_path: "/Code/app/notes.SCRATCH".into(),
-            snapshot,
-        },
+        (
+            dependency.to_string_lossy().into_owned(),
+            "/Code/app/notes.SCRATCH".into(),
+        ),
+        snapshot,
     );
     state.save(&paths.data_dir).unwrap();
     let db = Database::new(paths.db_path.clone());
@@ -817,5 +849,310 @@ fn regex_filename_is_excluded_from_scan_events_and_old_queue() {
         "legacy queued exclusions must not upload"
     );
     assert!(dependency.exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+fn check_mapping_after_restart(new_source: bool, destination: &str, completed: bool) {
+    let (root, paths) = test_paths("mapping-restart");
+    paths.ensure().unwrap();
+    let db = Database::new(paths.db_path.clone());
+    db.init().unwrap();
+    let backend = MockBackend::new();
+    let a = root.join("A");
+    let b = root.join("B");
+    fs::create_dir_all(&a).unwrap();
+    fs::create_dir_all(&b).unwrap();
+    let file = a.join("report.txt");
+    fs::write(&file, b"v1").unwrap();
+    let mut state = KnownFolderState {
+        baseline_initialized: true,
+        ..Default::default()
+    };
+    let job = KnownFolderUploadJob {
+        local_path: file.clone(),
+        remote_path: "/Old/report.txt".into(),
+        snapshot: FileSnapshot::from_metadata(&fs::metadata(&file).unwrap()),
+    };
+    if completed {
+        process_known_folder_uploads(
+            &paths,
+            &backend,
+            &db,
+            &source_config(&a, "/Old"),
+            vec![job],
+            &mut state,
+        )
+        .unwrap();
+    } else {
+        state.queue_uploads(&paths.data_dir, &[job]).unwrap();
+        fs::write(&file, b"v2 after remap").unwrap();
+    }
+    drop(state);
+    let config = source_config(if new_source { &b } else { &a }, destination);
+    let roots = configured_known_folders(&config, &paths).unwrap();
+    let mut state = KnownFolderState::load(&paths.data_dir, &roots).unwrap();
+    retry_known_folder_uploads(&paths, &backend, &db, &config, &mut state).unwrap();
+    let read = |name: &str| {
+        backend
+            .get_metadata_by_path(name)
+            .unwrap()
+            .map(|entry| backend.download(&entry.remote_id).unwrap())
+    };
+    let expected = if completed {
+        Some(b"v1".to_vec())
+    } else if !new_source && destination == "/Old" {
+        Some(b"v2 after remap".to_vec())
+    } else {
+        None
+    };
+    let old = read("/Old/report.txt");
+    let mut jobs = Vec::new();
+    super::scan::collect_local_path(&config, &roots[0], &roots[0].local, &state, &mut jobs)
+        .unwrap();
+    let retarget = !new_source && destination == "/New";
+    assert_eq!((old, jobs.len()), (expected, usize::from(retarget)));
+    process_known_folder_uploads(&paths, &backend, &db, &config, jobs, &mut state).unwrap();
+    if retarget {
+        assert_eq!(read("/New/report.txt"), Some(fs::read(&file).unwrap()));
+    }
+    drop(state);
+    let mut state = KnownFolderState::load(&paths.data_dir, &roots).unwrap();
+    retry_known_folder_uploads(&paths, &backend, &db, &config, &mut state).unwrap();
+    assert_eq!(
+        state.pending.len(),
+        usize::from(!completed && (retarget || new_source))
+    );
+    let mut jobs = Vec::new();
+    super::scan::collect_local_path(&config, &roots[0], &roots[0].local, &state, &mut jobs)
+        .unwrap();
+    assert!(jobs.is_empty());
+    drop(state);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn mapping_restart_changed_source_pauses_old_job() {
+    check_mapping_after_restart(true, "/Old", false);
+}
+
+#[test]
+fn mapping_restart_changed_destination_scans_new_target() {
+    check_mapping_after_restart(false, "/New", false);
+}
+
+#[test]
+fn mapping_restart_unchanged_retries_latest_once() {
+    check_mapping_after_restart(false, "/Old", false);
+}
+
+#[test]
+fn mapping_restart_completed_snapshot_does_not_mask_new_target() {
+    check_mapping_after_restart(false, "/New", true);
+}
+
+#[test]
+fn mapping_restart_migrates_legacy_sqlite_once_and_keeps_paused_work() {
+    let (root, paths) = test_paths("legacy-mapping");
+    paths.ensure().unwrap();
+    let source = root.join("source");
+    fs::create_dir(&source).unwrap();
+    let file = source.join("queued");
+    let history = source.join("history");
+    fs::write(&file, b"same signature").unwrap();
+    fs::write(&history, b"old history").unwrap();
+    let conn =
+        rusqlite::Connection::open(paths.data_dir.join("known-folders-state.sqlite3")).unwrap();
+    conn.execute_batch("CREATE TABLE settings(key TEXT PRIMARY KEY,value INTEGER);
+        INSERT INTO settings VALUES ('baseline',1);
+        CREATE TABLE files(local TEXT PRIMARY KEY,size INTEGER,modified INTEGER,nanos INTEGER);
+        CREATE TABLE pending(local TEXT PRIMARY KEY,remote TEXT,size INTEGER,modified INTEGER,nanos INTEGER);").unwrap();
+    for path in [&file, &history] {
+        let snap = FileSnapshot::from_metadata(&fs::metadata(path).unwrap());
+        conn.execute(
+            "INSERT INTO files VALUES(?1, ?2, ?3, ?4)",
+            rusqlite::params![
+                path.to_string_lossy(),
+                snap.size,
+                snap.modified_unix,
+                snap.modified_nanos
+            ],
+        )
+        .unwrap();
+    }
+    conn.execute("INSERT INTO pending SELECT local, '/Old/queued',size,modified,nanos FROM files WHERE local=?1",[file.to_string_lossy()]).unwrap();
+    drop(conn);
+    let config = source_config(&source, "/New");
+    let roots = configured_known_folders(&config, &paths).unwrap();
+    let mut state = KnownFolderState::load(&paths.data_dir, &roots).unwrap();
+    let db = Database::new(paths.db_path.clone());
+    db.init().unwrap();
+    let backend = MockBackend::new();
+    retry_known_folder_uploads(&paths, &backend, &db, &config, &mut state).unwrap();
+    sync_known_folder_root(&paths, &backend, &db, &config, &roots[0], &mut state).unwrap();
+    assert!(
+        backend
+            .get_metadata_by_path("/New/queued")
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        backend
+            .get_metadata_by_path("/Old/queued")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        backend
+            .get_metadata_by_path("/New/history")
+            .unwrap()
+            .is_none()
+    );
+    drop(state);
+    let config = source_config(&source, "/Old");
+    let roots = configured_known_folders(&config, &paths).unwrap();
+    let mut state = KnownFolderState::load(&paths.data_dir, &roots).unwrap();
+    assert_eq!(state.pending.len(), 1);
+    assert_eq!(state.files.len(), 3);
+    retry_known_folder_uploads(&paths, &backend, &db, &config, &mut state).unwrap();
+    assert!(state.pending.is_empty());
+    assert!(
+        backend
+            .get_metadata_by_path("/Old/queued")
+            .unwrap()
+            .is_some()
+    );
+    drop(state);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+#[cfg(unix)]
+fn mapping_restart_does_not_follow_replaced_ancestor_or_prune_disconnected_source() {
+    let (root, paths) = test_paths("paused-retry");
+    paths.ensure().unwrap();
+    let source = root.join("source");
+    let sub = source.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    let file = sub.join("file");
+    fs::write(&file, b"original").unwrap();
+    let config = source_config(&source, "/Old");
+    let mut state = KnownFolderState::default();
+    let job = KnownFolderUploadJob {
+        local_path: file.clone(),
+        remote_path: "/Old/sub/file".into(),
+        snapshot: FileSnapshot::from_metadata(&fs::metadata(&file).unwrap()),
+    };
+    state.queue_uploads(&paths.data_dir, &[job]).unwrap();
+    let db = Database::new(paths.db_path.clone());
+    db.init().unwrap();
+    let backend = MockBackend::new();
+    fs::rename(&sub, root.join("elsewhere")).unwrap();
+    std::os::unix::fs::symlink(root.join("elsewhere"), &sub).unwrap();
+    retry_known_folder_uploads(&paths, &backend, &db, &config, &mut state).unwrap();
+    assert_eq!(state.pending.len(), 1);
+    let watched = configured_known_folders(&config, &paths).unwrap();
+    fs::rename(&source, root.join("detached")).unwrap();
+    let events = HashSet::from([file]);
+    sync_known_folder_paths(
+        &paths, &backend, &db, &config, &watched, &events, &mut state,
+    )
+    .unwrap();
+    drop(state);
+    let mut state = KnownFolderState::load(&paths.data_dir, &[]).unwrap();
+    retry_known_folder_uploads(&paths, &backend, &db, &config, &mut state).unwrap();
+    assert_eq!(state.pending.len(), 1);
+    assert!(
+        backend
+            .get_metadata_by_path("/Old/sub/file")
+            .unwrap()
+            .is_none()
+    );
+    drop(state);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn legacy_seconds_wait_for_ready_source_without_masking_a_precise_change() {
+    let (root, paths) = test_paths("deferred-precision");
+    paths.ensure().unwrap();
+    let source = root.join("restored");
+    let history = source.join("old");
+    let precise = source.join("precise");
+    let data = serde_json::json!({
+        "baseline_initialized":true,
+        "files":{
+            history.to_str().unwrap(): {"size":1,"modified_unix":1_790_000_000},
+            precise.to_str().unwrap(): {"size":1,"modified_unix":1_790_000_000,"modified_nanos":0}
+        }
+    });
+    fs::write(
+        paths.data_dir.join("known-folders-state.json"),
+        data.to_string(),
+    )
+    .unwrap();
+    drop(KnownFolderState::load(&paths.data_dir, &[]).unwrap());
+    fs::create_dir(&source).unwrap();
+    for file in [&history, &precise] {
+        fs::write(file, b"x").unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(file)
+            .unwrap()
+            .set_times(
+                fs::FileTimes::new().set_modified(
+                    std::time::UNIX_EPOCH + Duration::new(1_790_000_000, 100_000_000),
+                ),
+            )
+            .unwrap();
+    }
+    let config = source_config(&source, "/Restored");
+    let roots = configured_known_folders(&config, &paths).unwrap();
+    let state = KnownFolderState::load(&paths.data_dir, &roots).unwrap();
+    let mut jobs = Vec::new();
+    super::scan::collect_local_path(&config, &roots[0], &source, &state, &mut jobs).unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].local_path, precise);
+    drop(state);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn overlapping_watch_roots_dispatch_each_destination_once() {
+    let (root, paths) = test_paths("overlapping-roots");
+    paths.ensure().unwrap();
+    let source = root.join("A");
+    let sub = source.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    let file = sub.join("file");
+    fs::write(&file, b"contents").unwrap();
+    let mut config = source_config(&source, "/Old");
+    for remote in ["/Old/sub", "/New"] {
+        config
+            .known_folders
+            .folders
+            .push(twodrive_core::KnownFolderConfig {
+                local: sub.to_string_lossy().into_owned(),
+                remote: remote.into(),
+            });
+    }
+    let roots = configured_known_folders(&config, &paths).unwrap();
+    let db = Database::new(paths.db_path.clone());
+    db.init().unwrap();
+    let backend = DelayedBackend::new();
+    let mut state = KnownFolderState::default();
+    sync_known_folder_paths(
+        &paths,
+        &backend,
+        &db,
+        &config,
+        &roots,
+        &HashSet::from([file]),
+        &mut state,
+    )
+    .unwrap();
+    assert_eq!(backend.attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(state.files.len(), 2);
+    assert!(state.pending.is_empty());
+    drop(state);
     fs::remove_dir_all(root).unwrap();
 }

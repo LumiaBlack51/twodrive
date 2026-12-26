@@ -571,7 +571,23 @@ pub(crate) fn recover_interrupted_writes(db: &Database) -> anyhow::Result<()> {
     db.recover_checkpoint_handles()?;
     db.retire_interrupted_known_upload_claims()?;
     for record in db.all_records()? {
+        // Exclusion changes must not promote an explicitly failed save.
         if record.metadata.is_dir {
+            continue;
+        }
+        if matches!(
+            record.state,
+            FileState::Writing
+                | FileState::LocalOnly
+                | FileState::Dirty
+                | FileState::Uploading
+                | FileState::Incomplete
+        ) && let Some(cache) = &record.cache_path
+            && db.recover_write_failure(&record.metadata.remote_id, cache)?
+        {
+            continue;
+        }
+        if record.state == FileState::Incomplete {
             continue;
         }
         let excluded = db.excludes_file_name(&record.metadata.name);

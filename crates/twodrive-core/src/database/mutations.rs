@@ -200,7 +200,7 @@ impl Database {
         tx.execute(
             "UPDATE files SET office_backup_from=CASE WHEN ?7 AND NOT EXISTS
                 (SELECT 1 FROM pending_metadata_operations WHERE local_id=?4) THEN path END,
-                office_replacement_id=NULL, upload_retry_seconds=0, upload_after=?6, path = ?1, parent_path = ?2, name = ?3, pin_inheritance_blocked = 0, state = CASE WHEN is_dir = 0 AND ?5 AND cache_path IS NOT NULL THEN 'local_only' WHEN state = 'local_only' THEN 'dirty' WHEN state = 'error' AND cloud_remote_id IS NULL AND cache_path IS NOT NULL THEN 'dirty' ELSE state END WHERE remote_id = ?4",
+                office_replacement_id=NULL, upload_retry_seconds=0, upload_after=?6, path = ?1, parent_path = ?2, name = ?3, pin_inheritance_blocked = 0, state = CASE WHEN state = 'incomplete' THEN state WHEN is_dir = 0 AND ?5 AND cache_path IS NOT NULL THEN 'local_only' WHEN state = 'local_only' THEN 'dirty' WHEN state = 'error' AND cloud_remote_id IS NULL AND cache_path IS NOT NULL THEN 'dirty' ELSE state END WHERE remote_id = ?4",
             params![
                 new_path,
                 parent_cloud_path(&new_path),
@@ -230,7 +230,7 @@ impl Database {
                 .ok_or_else(|| anyhow::anyhow!("descendant path lost its parent prefix"))?;
             let descendant_path = normalize_cloud_path(&format!("{new_path}{suffix}"));
             tx.execute(
-                "UPDATE files SET path = ?1, parent_path = ?2, name = ?3, pin_inheritance_blocked = 0, state = CASE WHEN is_dir = 0 AND ?5 AND cache_path IS NOT NULL THEN 'local_only' WHEN state = 'local_only' THEN 'dirty' WHEN state = 'error' AND cloud_remote_id IS NULL AND cache_path IS NOT NULL THEN 'dirty' ELSE state END WHERE remote_id = ?4",
+                "UPDATE files SET path = ?1, parent_path = ?2, name = ?3, pin_inheritance_blocked = 0, state = CASE WHEN state = 'incomplete' THEN state WHEN is_dir = 0 AND ?5 AND cache_path IS NOT NULL THEN 'local_only' WHEN state = 'local_only' THEN 'dirty' WHEN state = 'error' AND cloud_remote_id IS NULL AND cache_path IS NOT NULL THEN 'dirty' ELSE state END WHERE remote_id = ?4",
                 params![
                     descendant_path,
                     parent_cloud_path(&descendant_path),
@@ -405,6 +405,16 @@ impl Database {
                 "SELECT remote_id, path, parent_path, name, is_dir, size, modified_unix, etag, state, cache_path, cache_accessed_unix, pin_explicit, pin_origin_remote_id, pin_inheritance_blocked, cloud_remote_id, local_mode FROM files WHERE remote_id = ?1",
                 params![target_local_id])?
             .ok_or_else(|| anyhow::anyhow!("replacement target disappeared"))?;
+        anyhow::ensure!(
+            source.state != FileState::Incomplete
+                && !source
+                    .cache_path
+                    .as_deref()
+                    .map(Self::write_failure_pending)
+                    .transpose()?
+                    .unwrap_or(false),
+            "cannot replace a file with an incomplete save"
+        );
         if source.metadata.is_dir || target.metadata.is_dir {
             anyhow::bail!("cannot replace a directory as a file");
         }
@@ -492,6 +502,8 @@ impl Database {
                 state = CASE WHEN ?11 THEN 'local_only' WHEN ?6 = 'writing' THEN 'writing' ELSE 'dirty' END,
                 office_backup_from=NULL, office_replacement_id=NULL, upload_retry_seconds=0, upload_after=?12, periodic_open = 0, first_local_ack=NULL,
                 first_unpublished_write = CASE WHEN ?6 = 'writing' AND NOT ?11 THEN ?8 ELSE NULL END,
+                -- Delayed readers of the former target must not open the new cache.
+                download_generation = download_generation + 1,
                 cache_path = ?7,
                 cache_accessed_unix = ?8,
                 local_mode = ?10
@@ -652,6 +664,24 @@ impl Database {
             params![record.metadata.remote_id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
+        // Replaying an uncertain create for deletion would send the failed
+        // bytes from this cache. Keep the original row until the claim settles.
+        anyhow::ensure!(
+            upload_path.is_none()
+                || upload_target_id.is_some()
+                || upload_cache_path
+                    .as_deref()
+                    .map(Path::new)
+                    .is_some_and(|path| Some(path) != record.cache_path.as_deref())
+                || (record.state != FileState::Incomplete
+                    && !record
+                        .cache_path
+                        .as_deref()
+                        .map(Self::write_failure_pending)
+                        .transpose()?
+                        .unwrap_or(false)),
+            "cannot delete an incomplete save with an unconfirmed create"
+        );
         // Legacy interrupted Uploading records predate the durable transfer claim.
         let upload_target_id = if upload_path.is_none() && record.state == FileState::Uploading {
             record.cloud_remote_id.clone()
@@ -862,7 +892,7 @@ impl Database {
         path: &str,
         cache_path: &Path,
     ) -> anyhow::Result<bool> {
-        if self.excludes_upload(record) {
+        if self.excludes_upload(record) || Self::write_failure_pending(cache_path)? {
             return Ok(false);
         }
         Ok(self.connect()?.execute(

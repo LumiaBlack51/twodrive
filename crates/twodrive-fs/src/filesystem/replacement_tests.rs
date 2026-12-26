@@ -263,3 +263,35 @@ fn mounted_cold_replacement_keeps_source_bytes_and_target_cloud_id() {
     session.join();
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn replacement_invalidates_a_deferred_read_before_its_first_download() {
+    let (mut test, _, _) = pair("replace-deferred-target", b"UNIQUE-S");
+    let db = test.fs.db.clone();
+    let target = db.get_by_path(TARGET).unwrap().unwrap();
+    assert!(target.cache_path.is_none());
+    let id = &target.metadata.remote_id;
+    // A deferred open stores this generation before any bytes are read.
+    let generation = db.download_generation(id).unwrap();
+    replace(&mut test).unwrap();
+    let current = test.fs.refresh_record(&target);
+    assert_eq!(&current.metadata.remote_id, id);
+    let read = |generation| {
+        hydrate_generation(
+            &db,
+            &test.fs.cache_dir,
+            test.fs.backend.as_ref(),
+            &current,
+            generation,
+        )
+    };
+    let error = read(generation).unwrap_err();
+    assert_eq!(
+        error
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::raw_os_error),
+        Some(libc::ECANCELED)
+    );
+    let new_path = read(db.download_generation(id).unwrap()).unwrap();
+    assert_eq!(fs::read(new_path).unwrap(), b"UNIQUE-S");
+}

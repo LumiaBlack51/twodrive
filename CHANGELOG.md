@@ -4,6 +4,10 @@
 
 User-facing highlights moved from the former README. Releases hold published assets and verification notes; [debian/changelog](debian/changelog) retains package history. These entries describe changes at release time, not fresh test results or a guarantee of current behavior.
 
+## 0.2.35 — Check upload destinations after a restart
+
+TwoDrive pauses saved uploads whose source or destination has changed. A new scan can upload to the new destination. Files with an explicit write error stay local until rewritten. The mount releases obsolete file identities after the last reference goes away. GNOME Files now loads badges in batches for large folders and reports sync failures.
+
 ## 0.2.34 — Share OneDrive items from GNOME Files
 
 Choose **TwoDrive Share** on one synced file or folder to copy a link, grant access or manage existing permissions. Online-only items stay online-only. Review the audience and role before confirming. [Sharing guide](doc/usage.md#twodrive-share)

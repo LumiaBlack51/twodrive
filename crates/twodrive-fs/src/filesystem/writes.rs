@@ -94,6 +94,7 @@ impl<B: CloudBackend> TwoDriveFs<B> {
         let ino = self.inodes.insert_or_update(record.clone());
         let fh = self.next_fh;
         self.next_fh += 1;
+        self.inodes.open_handle(ino);
         self.write_handles.insert(
             fh,
             WriteHandle {
@@ -123,10 +124,10 @@ impl<B: CloudBackend> TwoDriveFs<B> {
         if record.metadata.is_dir {
             anyhow::bail!("cannot overwrite a directory as a file");
         }
-        let ino = self
-            .inodes
-            .ino_for_path(&record.metadata.path)
-            .ok_or_else(|| anyhow::anyhow!("existing inode disappeared"))?;
+        anyhow::ensure!(
+            self.inodes.ino_for_path(&record.metadata.path).is_some(),
+            "existing inode disappeared"
+        );
 
         fs::create_dir_all(&self.cache_dir)?;
         let cache_path = if truncate {
@@ -152,21 +153,36 @@ impl<B: CloudBackend> TwoDriveFs<B> {
             if !self.db.begin_truncated_write(&record, &cache_path)? {
                 anyhow::bail!("truncate target changed since open; reopen before writing");
             }
-            if let Some(mut o) = crate::office::Office::open(&cache_path)? {
-                o.truncate(0)?;
-            } else {
-                cache_guard.set_len(0)?;
+            let result = crate::office::Office::open(&cache_path).and_then(|office| match office {
+                Some(mut o) => o.truncate(0),
+                None => cache_guard.set_len(0).map_err(Into::into),
+            });
+            if let Err(err) = result {
+                self.db.mark_incomplete_write(
+                    &record.metadata.remote_id,
+                    &cache_path,
+                    crate::office::logical_size(&cache_path).ok(),
+                )?;
+                return Err(err);
             }
+            self.db.reset_incomplete_write(
+                &record.metadata.remote_id,
+                &record.metadata.path,
+                &cache_path,
+            )?;
         }
         let updated = self
             .db
             .get_by_remote_id(&record.metadata.remote_id)?
             .ok_or_else(|| anyhow::anyhow!("overwrite record disappeared"))?;
-        self.inodes.replace_ino_record(ino, updated.clone());
+        // A CREATE for an existing file may race ahead of the directory
+        // refresh that would have detached the former owner of this path.
+        let ino = self.inodes.insert_or_update(updated.clone());
         let base_etag = record_upload_etag(&record);
 
         let fh = self.next_fh;
         self.next_fh += 1;
+        self.inodes.open_handle(ino);
         self.write_handles.insert(
             fh,
             WriteHandle {
@@ -212,6 +228,22 @@ impl<B: CloudBackend> TwoDriveFs<B> {
         offset: u64,
         data: Option<&[u8]>,
     ) -> anyhow::Result<()> {
+        // Keep the byte gate until a failed write has been made ineligible
+        // for the periodic uploader, including after an accepted short write.
+        let gate = match self.prepare_write_gate(fh, offset, data) {
+            Ok(gate) => gate,
+            Err(err) => return self.finish_write_io(fh, Err(err), false),
+        };
+        let result = self.write_under_gate(fh, offset, data, &gate);
+        self.finish_write_io(fh, result, data.is_none() && offset == 0)
+    }
+
+    fn prepare_write_gate(
+        &self,
+        fh: u64,
+        offset: u64,
+        data: Option<&[u8]>,
+    ) -> anyhow::Result<crate::snapshot::CacheGate> {
         let handle = self
             .write_handles
             .get(&fh)
@@ -232,7 +264,17 @@ impl<B: CloudBackend> TwoDriveFs<B> {
                 crate::office::Office::enroll(&handle.cache_path, &source, false)?;
             }
         }
-        let gate = crate::snapshot::CacheGate::acquire(&handle.cache_path)?;
+        Ok(crate::snapshot::CacheGate::acquire(&handle.cache_path)?)
+    }
+
+    fn write_under_gate(
+        &mut self,
+        fh: u64,
+        offset: u64,
+        data: Option<&[u8]>,
+        gate: &crate::snapshot::CacheGate,
+    ) -> anyhow::Result<()> {
+        let handle = &self.write_handles[&fh];
         let end = match data {
             Some(bytes) => offset
                 .checked_add(bytes.len() as u64)
@@ -269,6 +311,40 @@ impl<B: CloudBackend> TwoDriveFs<B> {
             Some(bytes) => Ok(handle._cache_guard.write_all_at(bytes, offset)?),
             None => Ok(handle._cache_guard.set_len(offset)?),
         }
+    }
+
+    fn finish_write_io(
+        &self,
+        fh: u64,
+        result: anyhow::Result<()>,
+        reset: bool,
+    ) -> anyhow::Result<()> {
+        if (result.is_err() || reset)
+            && let Some(handle) = self.write_handles.get(&fh)
+            && handle.changed
+            && !handle.unlinked
+        {
+            if result.is_err() {
+                let size = crate::office::handle_size(
+                    &handle.cache_path,
+                    &handle._cache_guard,
+                    handle.office.as_ref(),
+                )
+                .ok();
+                self.db.mark_incomplete_write(
+                    &handle.record_remote_id,
+                    &handle.cache_path,
+                    size,
+                )?;
+            } else {
+                self.db.reset_incomplete_write(
+                    &handle.record_remote_id,
+                    &handle.path,
+                    &handle.cache_path,
+                )?;
+            }
+        }
+        result
     }
 
     #[cfg(test)]
@@ -410,8 +486,7 @@ impl<B: CloudBackend> TwoDriveFs<B> {
                     && !other.unlinked
             })
         {
-            crate::office::sync(&current.cache_path)?;
-            current._cache_guard.sync_all()?;
+            self.sync_handle(fh, false)?;
             self.write_handles.get_mut(&fh).unwrap().uploaded = true;
             return Ok(());
         }
@@ -430,10 +505,10 @@ impl<B: CloudBackend> TwoDriveFs<B> {
             return Ok(());
         }
         let _gate = crate::snapshot::CacheGate::acquire(&handle.cache_path)?;
-        if let Some(o) = crate::office::Office::open(&handle.cache_path)? {
-            o.sync()?;
-        }
-        handle._cache_guard.sync_all()?;
+        self.finish_write_io(fh, self.sync_handle_bytes(fh, false), false)?;
+        let handle = self.write_handles.get_mut(&fh).unwrap();
+        self.db
+            .recover_write_failure(&handle.record_remote_id, &handle.cache_path)?;
         if self
             .db
             .finish_checkpointed_handle(&handle.record_remote_id, &handle.cache_path)?
@@ -451,7 +526,7 @@ impl<B: CloudBackend> TwoDriveFs<B> {
             .db
             .get_by_remote_id(&handle.record_remote_id)?
             .ok_or_else(|| anyhow::anyhow!("closed upload record disappeared"))?;
-        let excluded = self.db.excludes_upload(&record);
+        let excluded = record.state == FileState::Incomplete || self.db.excludes_upload(&record);
         self.inodes.replace_ino_record(handle.ino, record);
         if !excluded {
             self.upload_pool.enqueue(handle.record_remote_id.clone())?;
@@ -466,11 +541,20 @@ impl<B: CloudBackend> TwoDriveFs<B> {
             .write_handles
             .get(&fh)
             .ok_or_else(|| anyhow::anyhow!("write handle does not exist"))?;
-        crate::office::sync(&handle.cache_path)?;
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&handle.cache_path)?;
+        let _gate = crate::snapshot::CacheGate::acquire(&handle.cache_path)?;
+        let result = self.sync_handle_bytes(fh, datasync);
+        self.finish_write_io(fh, result, false)
+    }
+
+    fn sync_handle_bytes(&self, fh: u64, datasync: bool) -> anyhow::Result<()> {
+        let handle = self
+            .write_handles
+            .get(&fh)
+            .ok_or_else(|| anyhow::anyhow!("write handle does not exist"))?;
+        if let Some(o) = crate::office::Office::open(&handle.cache_path)? {
+            o.sync()?;
+        }
+        let file = &handle._cache_guard;
         if datasync {
             file.sync_data()?;
         } else {
@@ -513,9 +597,19 @@ impl<B: CloudBackend> TwoDriveFs<B> {
         #[cfg(test)] mut step: impl FnMut(ResizeStep) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
         use std::os::unix::fs::MetadataExt;
-        let original = self
+        let mut original = self
             .record_for_ino(ino)
             .ok_or_else(|| anyhow::anyhow!("truncate record does not exist"))?;
+        if let Some(cache) = &original.cache_path
+            && self
+                .db
+                .recover_write_failure(&original.metadata.remote_id, cache)?
+        {
+            original = self
+                .db
+                .get_by_remote_id(&original.metadata.remote_id)?
+                .ok_or_else(|| anyhow::anyhow!("truncate target disappeared"))?;
+        }
         anyhow::ensure!(!original.metadata.is_dir, "cannot truncate a directory");
         let fresh = size == 0 && original.cache_path.is_none();
         let cache_path = if size != 0 {
@@ -582,7 +676,6 @@ impl<B: CloudBackend> TwoDriveFs<B> {
                 return Err(err);
             }
         };
-        let mut resized = false;
         let result = (|| -> anyhow::Result<()> {
             #[cfg(test)]
             step(ResizeStep::Claimed)?;
@@ -591,7 +684,6 @@ impl<B: CloudBackend> TwoDriveFs<B> {
             } else {
                 file.set_len(size)?;
             }
-            resized = true;
             #[cfg(test)]
             step(ResizeStep::Resized)?;
             if let Some(o) = &office {
@@ -603,23 +695,27 @@ impl<B: CloudBackend> TwoDriveFs<B> {
             Ok(())
         })();
         check_file()?;
-        if let Err(err) = &result {
-            let current = crate::office::handle_size(&cache_path, &file, office.as_ref())?;
-            if !resized && current == before {
+        if let Err(err) = result {
+            // Both set_len and the Office transaction only change bytes if the
+            // logical length changes. A fresh zero cache has no previous local
+            // content and must not replace an online-only file on failure.
+            let current = crate::office::handle_size(&cache_path, &file, office.as_ref()).ok();
+            if current == Some(before) {
                 claim.restore()?;
                 if fresh {
                     drop(file);
                     let _ = self.db.remove_unreferenced_cache(&cache_path);
                 }
-                return result;
+            } else {
+                // Never publish the failed revision, even transiently. The
+                // gate also prevents a checkpoint from claiming these bytes.
+                self.db
+                    .mark_incomplete_write(&record.metadata.remote_id, &cache_path, current)?;
+                if let Some(current) = current {
+                    self.inodes.replace_size(ino, current);
+                }
             }
-            // set_len and the Office transaction are atomic. A failed sync
-            // still leaves the new length visible. Keep it recoverable by the
-            // live dirty sweep, without reporting success to the application.
-            anyhow::ensure!(
-                current == size,
-                "unexpected cache length after resize failure: {err}"
-            );
+            return Err(err);
         }
         let writer_open = self.write_handles.values().any(|h| {
             h.record_remote_id == record.metadata.remote_id
@@ -630,7 +726,6 @@ impl<B: CloudBackend> TwoDriveFs<B> {
         });
         claim.finish(writer_open)?;
         self.inodes.replace_size(ino, size);
-        result?;
         #[cfg(test)]
         step(ResizeStep::Committed)?;
         if !writer_open && !self.db.excludes_upload(&record) {
