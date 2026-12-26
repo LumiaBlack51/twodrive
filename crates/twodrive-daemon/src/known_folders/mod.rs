@@ -58,6 +58,7 @@ fn run_known_folder_sync(paths: AppPaths, config: Config) -> anyhow::Result<()> 
     };
     let roots = configured_known_folders(&config, &paths)?;
     if roots.is_empty() {
+        eprintln!("twodrive: no ready known folder mappings; saved uploads remain paused");
         return Ok(());
     }
 
@@ -65,7 +66,7 @@ fn run_known_folder_sync(paths: AppPaths, config: Config) -> anyhow::Result<()> 
     let db = Database::new(paths.db_path.clone());
     db.init()?;
     let backend = GraphBackend::from_paths(&paths)?;
-    let mut state = KnownFolderState::load(&paths.data_dir)?;
+    let mut state = KnownFolderState::load(&paths.data_dir, &roots)?;
 
     let (tx, rx) = mpsc::sync_channel(events::MAX_PENDING_PATHS);
     let overflow = Arc::new(AtomicBool::new(false));
@@ -90,7 +91,7 @@ fn run_known_folder_sync(paths: AppPaths, config: Config) -> anyhow::Result<()> 
 
     if !state.baseline_initialized {
         for root in &roots {
-            baseline_known_folder_path(&config, &root.local, &mut state)?;
+            baseline_known_folder_path(&config, root, &mut state)?;
         }
         state.baseline_initialized = true;
         state.save(&paths.data_dir)?;

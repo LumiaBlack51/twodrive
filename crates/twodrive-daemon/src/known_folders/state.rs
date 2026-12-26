@@ -18,19 +18,34 @@ pub(super) struct KnownFolderUploadJob {
     pub(super) snapshot: FileSnapshot,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+// A redirected job and a paused job can refer to the same local file.
+pub(super) type UploadKey = (String, String);
+
+impl KnownFolderUploadJob {
+    pub(super) fn key(&self) -> UploadKey {
+        (
+            self.local_path.to_string_lossy().into_owned(),
+            self.remote_path.clone(),
+        )
+    }
+}
+
+#[derive(Debug, Default)]
 pub(super) struct KnownFolderState {
-    #[serde(skip)]
     pub(super) rate_deferred: bool,
-    #[serde(skip)]
+    pub(super) paused_count: usize,
     pub(super) rate: std::sync::Arc<std::sync::Mutex<super::rate::UploadRate>>,
-    #[serde(skip)]
     pub(super) storage: Option<rusqlite::Connection>,
-    #[serde(default)]
     pub(super) baseline_initialized: bool,
-    #[serde(default)]
+    pub(super) files: HashMap<UploadKey, FileSnapshot>,
+    pub(super) pending: HashMap<UploadKey, FileSnapshot>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub(super) struct LegacyState {
+    pub(super) baseline_initialized: bool,
     pub(super) files: HashMap<String, FileSnapshot>,
-    #[serde(default)]
     pub(super) pending: HashMap<String, PendingKnownFolderUpload>,
 }
 
@@ -41,31 +56,15 @@ pub(super) struct PendingKnownFolderUpload {
 }
 
 impl KnownFolderState {
-    pub(super) fn remove_path(&mut self, path: &Path) {
-        let key = path.to_string_lossy();
-        self.files.retain(|local_path, _| {
-            local_path != key.as_ref() && !local_path.starts_with(&format!("{key}/"))
-        });
-        self.pending.retain(|local_path, _| {
-            local_path != key.as_ref() && !local_path.starts_with(&format!("{key}/"))
-        });
-    }
-
-    pub(super) fn prune_missing_pending(&mut self) -> usize {
-        let missing = self
-            .pending
-            .keys()
-            .filter(|local_path| !Path::new(local_path).is_file())
-            .cloned()
-            .collect::<Vec<_>>();
-        for local_path in &missing {
-            eprintln!(
-                "twodrive: dropping queued known folder upload because the local file is gone: {local_path}"
-            );
-            self.pending.remove(local_path);
-            self.files.remove(local_path);
-        }
-        missing.len()
+    pub(super) fn remove_path(&mut self, root: &KnownFolderRoot, path: &Path) {
+        // A deletion in one mapping must not consume a different paused job.
+        let keep = |(local, remote): &UploadKey, _: &mut FileSnapshot| {
+            let local = Path::new(local);
+            !local.starts_with(path)
+                || !super::scan::remote_path_for(root, local).is_ok_and(|target| &target == remote)
+        };
+        self.files.retain(keep);
+        self.pending.retain(keep);
     }
 }
 
@@ -73,8 +72,15 @@ impl KnownFolderState {
 pub(super) struct FileSnapshot {
     pub(super) size: u64,
     pub(super) modified_unix: i64,
-    #[serde(default)]
+    #[serde(default = "unknown_nanos")]
     pub(super) modified_nanos: u32,
+}
+
+// Reserve a value outside the subsecond range. Zero is a real timestamp,
+// and a source may still be offline when importing a seconds-only JSON file.
+pub(super) const UNKNOWN_NANOS: u32 = 1_000_000_000;
+fn unknown_nanos() -> u32 {
+    UNKNOWN_NANOS
 }
 
 impl FileSnapshot {
