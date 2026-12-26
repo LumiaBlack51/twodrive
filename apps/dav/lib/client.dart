@@ -14,7 +14,9 @@ class AuthorizationExpired extends StateError {
   AuthorizationExpired(super.message);
 }
 
-enum TransferPhase { running, completed, failed, unconfirmed }
+enum TransferPhase { running, completed, failed, cancelled, unconfirmed }
+
+enum _TransferDispatch { pending, cancelled, sent }
 
 class Transfer {
   Transfer(this.id, this.operation, this.args, {this.account});
@@ -25,10 +27,12 @@ class Transfer {
   int done = 0;
   int total = 0;
   TransferPhase phase = TransferPhase.running;
+  _TransferDispatch _dispatch = _TransferDispatch.pending;
   String get stateKey => switch (phase) {
     TransferPhase.running => '传输中',
     TransferPhase.completed => '已完成',
     TransferPhase.failed => '未完成',
+    TransferPhase.cancelled => '已取消',
     TransferPhase.unconfirmed => '结果未确认',
   };
   String get state => tr(stateKey);
@@ -37,6 +41,7 @@ class Transfer {
       '传输中' => TransferPhase.running,
       '已完成' => TransferPhase.completed,
       '未完成' => TransferPhase.failed,
+      '已取消' => TransferPhase.cancelled,
       '结果未确认' => TransferPhase.unconfirmed,
       _ => throw ArgumentError.value(value, 'state'),
     };
@@ -1301,7 +1306,14 @@ class StorageClient extends ChangeNotifier {
     notifyListeners();
     await started;
     try {
+      // The engine cannot cancel an ID it has not received yet. Keep the
+      // transfer running until this point so shutdown waits for its result.
+      if (task._dispatch == _TransferDispatch.cancelled) {
+        task.phase = TransferPhase.cancelled;
+        return;
+      }
       requireProfile(args);
+      task._dispatch = _TransferDispatch.sent;
       final result = await request(task.view ? 'download' : op, args, id);
       if ((result['size'] ?? result['bytes']) case final int size) {
         task.total = size;
@@ -1396,15 +1408,26 @@ class StorageClient extends ChangeNotifier {
   @protected
   Future<void> openMountedOriginal(String path) => openMountedFile(path);
 
-  Future<void> cancelTransfer(int id) =>
-      request('cancel', {'id': id}).then((_) {});
-  Future<void> cancel() async {
-    final id = activeId ?? runningTransfers.firstOrNull?.id;
-    if (id != null) {
-      activity = tr('正在取消，等待当前网络读写返回');
-      notifyListeners();
-      await request('cancel', {'id': id});
+  Future<void> cancelTransfer(int id) async {
+    final task = runningTransfers.where((task) => task.id == id).firstOrNull;
+    if (task == null) return;
+    if (task._dispatch != _TransferDispatch.sent) {
+      task._dispatch = _TransferDispatch.cancelled;
+      return;
     }
+    await request('cancel', {'id': id});
+  }
+
+  Future<void> cancel() async {
+    final id = activeId;
+    if (id == null) {
+      final transfer = runningTransfers.firstOrNull;
+      if (transfer != null) await cancelTransfer(transfer.id);
+      return;
+    }
+    activity = tr('正在取消，等待当前网络读写返回');
+    notifyListeners();
+    await request('cancel', {'id': id});
   }
 
   Future<void> mountToggle([String? profileId]) {
@@ -1534,7 +1557,17 @@ class StorageClient extends ChangeNotifier {
     await refreshStatus();
   });
   @protected
-  Future<void> closeTransport() async => _process?.stdin.close();
+  Future<void> closeTransport() async {
+    final process = _process;
+    if (process == null) return;
+    try {
+      await process.stdin.close();
+    } finally {
+      // Closing the pipe only signals EOF. Give the engine the remainder
+      // of the existing shutdown timeout to release its state and handles.
+      await process.exitCode;
+    }
+  }
 
   List<Json> quitBlockers = const [];
 
@@ -1579,10 +1612,13 @@ class StorageClient extends ChangeNotifier {
       available = false;
       // The engine may close its pipe immediately after acknowledging quit.
       // That transport cleanup failure does not revoke the confirmed shutdown.
-      try {
-        await closeTransport().timeout(const Duration(seconds: 2));
-      } catch (_) {}
-      if (unconfirmedEngine != null) {
+      final cleanup = closeTransport().timeout(const Duration(seconds: 2));
+      if (unconfirmedEngine == null) {
+        try {
+          await cleanup;
+        } catch (_) {}
+      } else {
+        unawaited(cleanup.catchError((Object _) {}));
         // Losing the reply channel does not mean the process exited.
         // Keep the UI and its update checker alive if this retry times out.
         await unconfirmedEngine.exitCode.timeout(

@@ -64,9 +64,11 @@ class _TransferHistory {
     if (task.account != null) 'account': task.account,
     'done': task.done,
     'total': task.total,
+    // Older readers accept only complete, failed and unconfirmed.
+    if (task.phase == TransferPhase.cancelled) 'cancelled': true,
     'result': switch (task.stateKey) {
       '已完成' => 'complete',
-      '未完成' => 'failed',
+      '未完成' || '已取消' => 'failed',
       _ => 'unconfirmed',
     },
   };
@@ -103,6 +105,7 @@ class _TransferHistory {
       ..total = row['total'] as int
       ..state = switch (row['result']) {
         'complete' => '已完成',
+        'failed' when row['cancelled'] == true => '已取消',
         'failed' => '未完成',
         _ => '结果未确认',
       };

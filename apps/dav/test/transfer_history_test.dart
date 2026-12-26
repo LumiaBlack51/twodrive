@@ -13,6 +13,7 @@ class HistoryClient extends StorageClient {
   final calls = <String>[];
   final opened = <String>[];
   final openedOriginals = <String>[];
+  final cancelled = <int>[];
   String mountedFile = '';
   final uploadStarted = Completer<void>();
   Completer<Json>? heldUpload;
@@ -35,6 +36,9 @@ class HistoryClient extends StorageClient {
         };
       case 'status':
         return {'profile': profile['id'], 'connected': true};
+      case 'cancel':
+        cancelled.add(args['id'] as int);
+        return {};
       case 'upload':
         if (!uploadStarted.isCompleted) uploadStarted.complete();
         if (heldUpload case final hold?) return hold.future;
@@ -64,47 +68,137 @@ class HistoryClient extends StorageClient {
 }
 
 Future<File> stubEngine(Directory directory) async {
+  if (Platform.isWindows) {
+    return File('${directory.path}/engine.cmd').writeAsString(
+      '@echo off\r\nfindstr /R "." >nul\r\necho stopped>"%~dp0stopped"\r\n',
+    );
+  }
   final engine = File('${directory.path}/engine');
-  await engine.writeAsString('#!/bin/sh\ncat >/dev/null\n');
+  await engine.writeAsString(
+    '#!/bin/sh\ncat >/dev/null\necho stopped >"\${0%/*}/stopped"\n',
+  );
   expect((await Process.run('chmod', ['700', engine.path])).exitCode, 0);
   return engine;
 }
 
 void main() {
   test(
-    'English completed transfers keep their result after restart',
+    'immediate upload cancellation survives restart without dispatch',
     () async {
-      final temp = await Directory.systemTemp.createTemp(
-        'twodrive-locale-history-',
-      );
+      final temp = await Directory.systemTemp.createTemp('cancel-upload-');
       addTearDown(() => temp.delete(recursive: true));
-      addTearDown(() => desktopLocale.value = 'zh');
       final engine = await stubEngine(temp);
-      final first = HistoryClient();
-      await first.start(engine.path, temp.path, '', '');
-      desktopLocale.value = 'en';
-      await first.transfer('upload', {
-        ...identity,
-        'path': '/example.txt',
-        'source': '${temp.path}/example.txt',
-      });
-      expect(first.transfers.single.phase, TransferPhase.completed);
-      expect(first.transferInfo(first.transfers.single)['state'], '已完成');
-      expect(await first.shutdown(), isTrue);
-      first.dispose();
-      final second = HistoryClient();
+      final client = HistoryClient();
       addTearDown(() async {
-        await second.shutdown();
-        second.dispose();
+        await client.shutdown();
+        client.dispose();
       });
-      await second.start(engine.path, temp.path, '', '');
-      expect(second.transfers.single.phase, TransferPhase.completed);
-      desktopLocale.value = 'zh';
-      expect(second.transfers.single.state, '已完成');
-      expect(second.calls, isNot(contains('upload')));
+      await client.start(engine.path, temp.path, '', '');
+      expect(client.available, isTrue, reason: client.error);
+      final pending = client.transfer('upload', {
+        ...identity,
+        'path': '/sample.txt',
+        'source': '${temp.path}/sample.txt',
+      });
+      final task = client.runningTransfers.single;
+      expect(client.calls, isNot(contains('upload')));
+      await client.cancelTransfer(task.id);
+      await pending;
+      expect(client.calls, isNot(contains(anyOf('upload', 'cancel', 'list'))));
+      expect(task.stateKey, '已取消');
+      expect(client.runningTransfers, isEmpty);
+      expect(await client.shutdown(), isTrue);
+      final history = File('${temp.path}/transfer-history.json');
+      final saved = jsonDecode(await history.readAsString()) as Json;
+      final row = (saved['transfers'] as List).single as Json;
+      expect(saved['version'], 1);
+      expect(row['result'], 'failed');
+      expect(row['cancelled'], isTrue);
+
+      final restarted = HistoryClient();
+      addTearDown(() async {
+        await restarted.shutdown();
+        restarted.dispose();
+      });
+      await restarted.start(engine.path, temp.path, '', '');
+      expect(restarted.transferHistoryError, isNull);
+      expect(restarted.transfers.single.stateKey, '已取消');
+      expect(restarted.canRetryTransfer(restarted.transfers.single), isTrue);
+      expect(restarted.calls, isNot(contains('upload')));
     },
-    skip: Platform.isWindows,
   );
+
+  test(
+    'general cancel skips only the queued download, not an active upload',
+    () async {
+      final temp = await Directory.systemTemp.createTemp('cancel-download-');
+      addTearDown(() => temp.delete(recursive: true));
+      final client = HistoryClient()
+        ..available = true
+        ..profiles = [profile]
+        ..selected = 'account'
+        ..status = {'profile': 'account', 'connected': true}
+        ..heldUpload = Completer<Json>();
+      addTearDown(client.dispose);
+      final upload = client.transfer('upload', {
+        ...identity,
+        'path': '/active.txt',
+        'source': '${temp.path}/active.txt',
+      });
+      await client.uploadStarted.future;
+      final active = client.runningTransfers.single;
+      final output = File('${temp.path}/download.txt');
+      final download = client.transfer('download', {
+        ...identity,
+        'path': '/download.txt',
+        'output': output.path,
+      });
+      await client.cancel();
+      await download;
+      expect(client.calls, ['upload']);
+      expect(await output.exists(), isFalse);
+      expect(client.runningTransfers.single, active);
+      expect(client.transfers.first.stateKey, '已取消');
+      await client.cancelTransfer(active.id);
+      expect(client.cancelled, [active.id]);
+      // The engine can complete before a cancellation reaches it.
+      client.heldUpload!.complete({'size': 7});
+      await upload;
+      expect(active.phase, TransferPhase.completed);
+    },
+  );
+
+  test('English completed transfers keep their result after restart', () async {
+    final temp = await Directory.systemTemp.createTemp(
+      'twodrive-locale-history-',
+    );
+    addTearDown(() => temp.delete(recursive: true));
+    addTearDown(() => desktopLocale.value = 'zh');
+    final engine = await stubEngine(temp);
+    final first = HistoryClient();
+    await first.start(engine.path, temp.path, '', '');
+    desktopLocale.value = 'en';
+    await first.transfer('upload', {
+      ...identity,
+      'path': '/example.txt',
+      'source': '${temp.path}/example.txt',
+    });
+    expect(first.transfers.single.phase, TransferPhase.completed);
+    expect(first.transferInfo(first.transfers.single)['state'], '已完成');
+    expect(await first.shutdown(), isTrue);
+    expect(await File('${temp.path}/stopped').exists(), isTrue);
+    first.dispose();
+    final second = HistoryClient();
+    addTearDown(() async {
+      await second.shutdown();
+      second.dispose();
+    });
+    await second.start(engine.path, temp.path, '', '');
+    expect(second.transfers.single.phase, TransferPhase.completed);
+    desktopLocale.value = 'zh';
+    expect(second.transfers.single.state, '已完成');
+    expect(second.calls, isNot(contains('upload')));
+  });
 
   test('file-manager opens stay outside actual transfer history', () {
     final c = StorageClient()
@@ -164,66 +258,62 @@ void main() {
     expect(client.transfers, isEmpty);
   });
 
-  test(
-    'upload, download, and view survive restart with exact paths',
-    () async {
-      final temp = await Directory.systemTemp.createTemp('twodrive-history-');
-      addTearDown(() => temp.delete(recursive: true));
-      final engine = await stubEngine(temp);
-      final first = HistoryClient();
-      await first.start(engine.path, temp.path, '', '');
-      final local = '${temp.path}/上传 #.txt';
-      final output = '${temp.path}/下载 #.txt';
-      await first.transfer('upload', {
-        ...identity,
-        'path': '/测试/上传.txt',
-        'source': local,
-        'etag': 'original-version',
-        'unrelated': 'never persisted',
-      });
-      await first.transfer('download', {
-        ...identity,
-        'path': '/测试/下载.txt',
-        'output': output,
-      });
-      first.mountedFile = output;
-      first.status['mounts'] = [
-        {'profile': 'account', 'revision': 'one', 'path': temp.path},
-      ];
-      await first.viewCloudFile({
-        ...identity,
-        'name': '查看 #.docx',
-        'path': '/测试/查看 #.docx',
-        'size': 7,
-      });
-      expect(first.opened, isEmpty);
-      final viewedPath = first.openedOriginals.single;
-      expect(viewedPath, output);
-      expect(await first.shutdown(), isTrue);
-      first.dispose();
+  test('upload, download, and view survive restart with exact paths', () async {
+    final temp = await Directory.systemTemp.createTemp('twodrive-history-');
+    addTearDown(() => temp.delete(recursive: true));
+    final engine = await stubEngine(temp);
+    final first = HistoryClient();
+    await first.start(engine.path, temp.path, '', '');
+    final local = '${temp.path}/上传 #.txt';
+    final output = '${temp.path}/下载 #.txt';
+    await first.transfer('upload', {
+      ...identity,
+      'path': '/测试/上传.txt',
+      'source': local,
+      'etag': 'original-version',
+      'unrelated': 'never persisted',
+    });
+    await first.transfer('download', {
+      ...identity,
+      'path': '/测试/下载.txt',
+      'output': output,
+    });
+    first.mountedFile = output;
+    first.status['mounts'] = [
+      {'profile': 'account', 'revision': 'one', 'path': temp.path},
+    ];
+    await first.viewCloudFile({
+      ...identity,
+      'name': '查看 #.docx',
+      'path': '/测试/查看 #.docx',
+      'size': 7,
+    });
+    expect(first.opened, isEmpty);
+    final viewedPath = first.openedOriginals.single;
+    expect(viewedPath, output);
+    expect(await first.shutdown(), isTrue);
+    first.dispose();
 
-      final second = HistoryClient()..revision = 'two';
-      addTearDown(() async {
-        await second.shutdown();
-        second.dispose();
-      });
-      await second.start(engine.path, temp.path, '', '');
-      final rows = second.transferRows;
-      expect(rows.map((r) => r.manual!.operation), ['download', 'upload']);
-      expect(rows.map((r) => r.info['local_path']), [output, local]);
-      expect(rows.map((r) => r.info['state']), List.filled(2, '已完成'));
-      expect(rows.map((r) => r.info['bytes_total']), [7, 7]);
-      expect(rows.last.info['account'], 'Example Drive');
-      expect(rows.last.manual!.args['etag'], 'original-version');
-      expect(rows.last.manual!.args, isNot(contains('unrelated')));
-      expect(second.canRetryTransfer(rows.last.manual!), isFalse);
-      expect(second.opened, isEmpty);
-      expect(second.openedOriginals, isEmpty);
-      expect(second.calls, isNot(contains(anyOf('upload', 'download'))));
-      expect(await File(viewedPath).exists(), isTrue);
-    },
-    skip: Platform.isWindows,
-  );
+    final second = HistoryClient()..revision = 'two';
+    addTearDown(() async {
+      await second.shutdown();
+      second.dispose();
+    });
+    await second.start(engine.path, temp.path, '', '');
+    final rows = second.transferRows;
+    expect(rows.map((r) => r.manual!.operation), ['download', 'upload']);
+    expect(rows.map((r) => r.info['local_path']), [output, local]);
+    expect(rows.map((r) => r.info['state']), List.filled(2, '已完成'));
+    expect(rows.map((r) => r.info['bytes_total']), [7, 7]);
+    expect(rows.last.info['account'], 'Example Drive');
+    expect(rows.last.manual!.args['etag'], 'original-version');
+    expect(rows.last.manual!.args, isNot(contains('unrelated')));
+    expect(second.canRetryTransfer(rows.last.manual!), isFalse);
+    expect(second.opened, isEmpty);
+    expect(second.openedOriginals, isEmpty);
+    expect(second.calls, isNot(contains(anyOf('upload', 'download'))));
+    expect(await File(viewedPath).exists(), isTrue);
+  });
 
   test(
     'a saved in-flight upload stays unconfirmed and is not replayed',
@@ -276,7 +366,6 @@ void main() {
       expect(second.transfers.first.id, greaterThan(recoveredId));
       expect(second.transfers.last.state, '结果未确认');
     },
-    skip: Platform.isWindows,
   );
 
   test(
@@ -302,6 +391,5 @@ void main() {
       expect(client.transfers.single.state, '已完成');
       expect(await stored.readAsString(), 'bad history');
     },
-    skip: Platform.isWindows,
   );
 }

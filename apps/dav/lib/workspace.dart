@@ -1361,7 +1361,8 @@ class _WorkspaceState extends State<Workspace>
                 icon: const Icon(Icons.close, size: 18),
               ),
             if (task != null &&
-                task.phase == TransferPhase.failed &&
+                (task.phase == TransferPhase.failed ||
+                    task.phase == TransferPhase.cancelled) &&
                 !task.view)
               IconButton(
                 tooltip: '重试传输',

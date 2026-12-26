@@ -123,6 +123,7 @@ const _english = <String, String>{
   '正在更新文件': 'Updating files…',
   '已完成': 'Completed',
   '未完成': 'Incomplete',
+  '已取消': 'Cancelled',
   '正在取消，等待当前网络读写返回': 'Cancelling…',
   '正在卸载': 'Unmounting…',
   '正在挂载': 'Mounting…',
