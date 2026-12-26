@@ -9,6 +9,164 @@ pub struct CloudIdentity {
     pub drive: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IndexedItem {
+    pub id: String,
+    pub parent: Option<String>,
+    pub name: String,
+    pub kind: String,
+    pub size: u64,
+    pub etag: String,
+    pub modified: Option<String>,
+    pub deleted: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DownloadTask {
+    pub identity: CloudIdentity,
+    pub item: IndexedItem,
+    pub state: String,
+    pub done: u64,
+    pub error: Option<String>,
+}
+
+// Keep the indexed expression identical to the child probe. CAST must cover
+// the entire CASE so SQLite can match its text affinity to the opaque item ID.
+// A malformed row elsewhere must not prevent upgrading a healthy account.
+// SQLite may parse JSON5 even when json_valid returns 0. Keep the original
+// comparison for that narrow index range, including errors for malformed JSON.
+const INDEX_PARENT: &str =
+    "CREATE INDEX IF NOT EXISTS idx_cloud_items_parent ON cloud_items(
+        account, drive, json_valid(body), CAST(CASE WHEN json_valid(body) THEN json_extract(body,'$.parent') END AS TEXT))";
+const PRUNE_DELETED: &str =
+    "DELETE FROM cloud_items AS i
+     WHERE account=?1 AND drive=?2 AND json_extract(body,'$.deleted')=1
+       AND NOT EXISTS (
+         SELECT 1 FROM cloud_items AS child
+         WHERE child.account=i.account AND child.drive=i.drive
+           AND json_valid(child.body)=1
+           AND CAST(CASE WHEN json_valid(child.body) THEN json_extract(child.body,'$.parent') END AS TEXT)=i.id
+         UNION ALL
+         SELECT 1 FROM cloud_items AS legacy
+         WHERE legacy.account=i.account AND legacy.drive=i.drive AND json_valid(legacy.body)=0
+           AND json_extract(legacy.body,'$.parent')=i.id
+       )";
+
+impl Database {
+    pub fn init_cloud(&self) -> anyhow::Result<()> {
+        let conn = self.connect()?;
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS cloud_items(account TEXT NOT NULL,drive TEXT NOT NULL,id TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(account,drive,id));
+            CREATE TABLE IF NOT EXISTS cloud_stage(account TEXT NOT NULL,drive TEXT NOT NULL,id TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(account,drive,id));
+            CREATE TABLE IF NOT EXISTS cloud_delta(account TEXT NOT NULL,drive TEXT NOT NULL,link TEXT NOT NULL,PRIMARY KEY(account,drive));
+            CREATE TABLE IF NOT EXISTS cloud_tasks(account TEXT NOT NULL,drive TEXT NOT NULL,id TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(account,drive,id));")?;
+        conn.execute(INDEX_PARENT, [])?;
+        Ok(())
+    }
+    pub fn cloud_delta(&self, identity: &CloudIdentity) -> anyhow::Result<Option<String>> {
+        Ok(self
+            .connect()?
+            .query_row(
+                "SELECT link FROM cloud_delta WHERE account=?1 AND drive=?2",
+                params![identity.account, identity.drive],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+    pub fn cloud_begin(&self, identity: &CloudIdentity) -> anyhow::Result<()> {
+        self.connect()?.execute(
+            "DELETE FROM cloud_stage WHERE account=?1 AND drive=?2",
+            params![identity.account, identity.drive],
+        )?;
+        Ok(())
+    }
+    pub fn cloud_stage(
+        &self,
+        identity: &CloudIdentity,
+        items: &[IndexedItem],
+    ) -> anyhow::Result<()> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction()?;
+        for item in items {
+            tx.execute(
+                "INSERT OR REPLACE INTO cloud_stage VALUES(?1,?2,?3,?4)",
+                params![
+                    identity.account,
+                    identity.drive,
+                    item.id,
+                    serde_json::to_string(item)?
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn cloud_commit(
+        &self,
+        identity: &CloudIdentity,
+        link: &str,
+        replace: bool,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(!link.is_empty(), "missing_delta_link");
+        let mut conn = self.connect()?;
+        let tx = conn.transaction()?;
+        if replace {
+            tx.execute(
+                "DELETE FROM cloud_items WHERE account=?1 AND drive=?2",
+                params![identity.account, identity.drive],
+            )?;
+        }
+        tx.execute("INSERT OR REPLACE INTO cloud_items SELECT * FROM cloud_stage WHERE account=?1 AND drive=?2 AND json_extract(body,'$.deleted')=0", params![identity.account,identity.drive])?;
+        // Apply all moves first, then delete children before empty folders.
+        tx.execute("UPDATE cloud_items SET body=json_set(body,'$.deleted',json('true')) WHERE account=?1 AND drive=?2 AND id IN (SELECT id FROM cloud_stage WHERE account=?1 AND drive=?2 AND json_extract(body,'$.deleted')=1)", params![identity.account,identity.drive])?;
+        loop {
+            let removed = tx.execute(PRUNE_DELETED, params![identity.account, identity.drive])?;
+            if removed == 0 {
+                break;
+            }
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO cloud_delta VALUES(?1,?2,?3)",
+            params![identity.account, identity.drive, link],
+        )?;
+        tx.execute(
+            "DELETE FROM cloud_stage WHERE account=?1 AND drive=?2",
+            params![identity.account, identity.drive],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn cloud_items(&self, identity: &CloudIdentity) -> anyhow::Result<Vec<IndexedItem>> {
+        let conn = self.connect()?;
+        let mut stmt =
+            conn.prepare("SELECT body FROM cloud_items WHERE account=?1 AND drive=?2 ORDER BY id")?;
+        let rows = stmt.query_map(params![identity.account, identity.drive], |r| {
+            r.get::<_, String>(0)
+        })?;
+        rows.map(|r| Ok(serde_json::from_str(&r?)?)).collect()
+    }
+    pub fn cloud_task_save(&self, task: &DownloadTask) -> anyhow::Result<()> {
+        self.connect()?.execute(
+            "INSERT OR REPLACE INTO cloud_tasks VALUES(?1,?2,?3,?4)",
+            params![
+                task.identity.account,
+                task.identity.drive,
+                task.item.id,
+                serde_json::to_string(task)?
+            ],
+        )?;
+        Ok(())
+    }
+    pub fn cloud_tasks(&self, identity: &CloudIdentity) -> anyhow::Result<Vec<DownloadTask>> {
+        let conn = self.connect()?;
+        let mut stmt =
+            conn.prepare("SELECT body FROM cloud_tasks WHERE account=?1 AND drive=?2 ORDER BY id")?;
+        let rows = stmt.query_map(params![identity.account, identity.drive], |r| {
+            r.get::<_, String>(0)
+        })?;
+        rows.map(|r| Ok(serde_json::from_str(&r?)?)).collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -266,163 +424,5 @@ mod tests {
             db.cloud_delta(&identity).unwrap().as_deref(),
             Some("old-cursor")
         );
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct IndexedItem {
-    pub id: String,
-    pub parent: Option<String>,
-    pub name: String,
-    pub kind: String,
-    pub size: u64,
-    pub etag: String,
-    pub modified: Option<String>,
-    pub deleted: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DownloadTask {
-    pub identity: CloudIdentity,
-    pub item: IndexedItem,
-    pub state: String,
-    pub done: u64,
-    pub error: Option<String>,
-}
-
-// Keep the indexed expression identical to the child probe. CAST must cover
-// the entire CASE so SQLite can match its text affinity to the opaque item ID.
-// A malformed row elsewhere must not prevent upgrading a healthy account.
-// SQLite may parse JSON5 even when json_valid returns 0. Keep the original
-// comparison for that narrow index range, including errors for malformed JSON.
-const INDEX_PARENT: &str =
-    "CREATE INDEX IF NOT EXISTS idx_cloud_items_parent ON cloud_items(
-        account, drive, json_valid(body), CAST(CASE WHEN json_valid(body) THEN json_extract(body,'$.parent') END AS TEXT))";
-const PRUNE_DELETED: &str =
-    "DELETE FROM cloud_items AS i
-     WHERE account=?1 AND drive=?2 AND json_extract(body,'$.deleted')=1
-       AND NOT EXISTS (
-         SELECT 1 FROM cloud_items AS child
-         WHERE child.account=i.account AND child.drive=i.drive
-           AND json_valid(child.body)=1
-           AND CAST(CASE WHEN json_valid(child.body) THEN json_extract(child.body,'$.parent') END AS TEXT)=i.id
-         UNION ALL
-         SELECT 1 FROM cloud_items AS legacy
-         WHERE legacy.account=i.account AND legacy.drive=i.drive AND json_valid(legacy.body)=0
-           AND json_extract(legacy.body,'$.parent')=i.id
-       )";
-
-impl Database {
-    pub fn init_cloud(&self) -> anyhow::Result<()> {
-        let conn = self.connect()?;
-        conn.execute_batch("CREATE TABLE IF NOT EXISTS cloud_items(account TEXT NOT NULL,drive TEXT NOT NULL,id TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(account,drive,id));
-            CREATE TABLE IF NOT EXISTS cloud_stage(account TEXT NOT NULL,drive TEXT NOT NULL,id TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(account,drive,id));
-            CREATE TABLE IF NOT EXISTS cloud_delta(account TEXT NOT NULL,drive TEXT NOT NULL,link TEXT NOT NULL,PRIMARY KEY(account,drive));
-            CREATE TABLE IF NOT EXISTS cloud_tasks(account TEXT NOT NULL,drive TEXT NOT NULL,id TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(account,drive,id));")?;
-        conn.execute(INDEX_PARENT, [])?;
-        Ok(())
-    }
-    pub fn cloud_delta(&self, identity: &CloudIdentity) -> anyhow::Result<Option<String>> {
-        Ok(self
-            .connect()?
-            .query_row(
-                "SELECT link FROM cloud_delta WHERE account=?1 AND drive=?2",
-                params![identity.account, identity.drive],
-                |r| r.get(0),
-            )
-            .optional()?)
-    }
-    pub fn cloud_begin(&self, identity: &CloudIdentity) -> anyhow::Result<()> {
-        self.connect()?.execute(
-            "DELETE FROM cloud_stage WHERE account=?1 AND drive=?2",
-            params![identity.account, identity.drive],
-        )?;
-        Ok(())
-    }
-    pub fn cloud_stage(
-        &self,
-        identity: &CloudIdentity,
-        items: &[IndexedItem],
-    ) -> anyhow::Result<()> {
-        let mut conn = self.connect()?;
-        let tx = conn.transaction()?;
-        for item in items {
-            tx.execute(
-                "INSERT OR REPLACE INTO cloud_stage VALUES(?1,?2,?3,?4)",
-                params![
-                    identity.account,
-                    identity.drive,
-                    item.id,
-                    serde_json::to_string(item)?
-                ],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
-    }
-    pub fn cloud_commit(
-        &self,
-        identity: &CloudIdentity,
-        link: &str,
-        replace: bool,
-    ) -> anyhow::Result<()> {
-        anyhow::ensure!(!link.is_empty(), "missing_delta_link");
-        let mut conn = self.connect()?;
-        let tx = conn.transaction()?;
-        if replace {
-            tx.execute(
-                "DELETE FROM cloud_items WHERE account=?1 AND drive=?2",
-                params![identity.account, identity.drive],
-            )?;
-        }
-        tx.execute("INSERT OR REPLACE INTO cloud_items SELECT * FROM cloud_stage WHERE account=?1 AND drive=?2 AND json_extract(body,'$.deleted')=0", params![identity.account,identity.drive])?;
-        // Apply all moves first, then delete children before empty folders.
-        tx.execute("UPDATE cloud_items SET body=json_set(body,'$.deleted',json('true')) WHERE account=?1 AND drive=?2 AND id IN (SELECT id FROM cloud_stage WHERE account=?1 AND drive=?2 AND json_extract(body,'$.deleted')=1)", params![identity.account,identity.drive])?;
-        loop {
-            let removed = tx.execute(PRUNE_DELETED, params![identity.account, identity.drive])?;
-            if removed == 0 {
-                break;
-            }
-        }
-        tx.execute(
-            "INSERT OR REPLACE INTO cloud_delta VALUES(?1,?2,?3)",
-            params![identity.account, identity.drive, link],
-        )?;
-        tx.execute(
-            "DELETE FROM cloud_stage WHERE account=?1 AND drive=?2",
-            params![identity.account, identity.drive],
-        )?;
-        tx.commit()?;
-        Ok(())
-    }
-    pub fn cloud_items(&self, identity: &CloudIdentity) -> anyhow::Result<Vec<IndexedItem>> {
-        let conn = self.connect()?;
-        let mut stmt =
-            conn.prepare("SELECT body FROM cloud_items WHERE account=?1 AND drive=?2 ORDER BY id")?;
-        let rows = stmt.query_map(params![identity.account, identity.drive], |r| {
-            r.get::<_, String>(0)
-        })?;
-        rows.map(|r| Ok(serde_json::from_str(&r?)?)).collect()
-    }
-    pub fn cloud_task_save(&self, task: &DownloadTask) -> anyhow::Result<()> {
-        self.connect()?.execute(
-            "INSERT OR REPLACE INTO cloud_tasks VALUES(?1,?2,?3,?4)",
-            params![
-                task.identity.account,
-                task.identity.drive,
-                task.item.id,
-                serde_json::to_string(task)?
-            ],
-        )?;
-        Ok(())
-    }
-    pub fn cloud_tasks(&self, identity: &CloudIdentity) -> anyhow::Result<Vec<DownloadTask>> {
-        let conn = self.connect()?;
-        let mut stmt =
-            conn.prepare("SELECT body FROM cloud_tasks WHERE account=?1 AND drive=?2 ORDER BY id")?;
-        let rows = stmt.query_map(params![identity.account, identity.drive], |r| {
-            r.get::<_, String>(0)
-        })?;
-        rows.map(|r| Ok(serde_json::from_str(&r?)?)).collect()
     }
 }

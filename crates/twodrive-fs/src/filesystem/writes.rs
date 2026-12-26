@@ -582,34 +582,49 @@ impl<B: CloudBackend> TwoDriveFs<B> {
         }
         #[cfg(test)]
         checkpoint(ResizeStep::Claimed)?;
-        let resize = file.set_len(size);
-        if resize.is_err() && check_identity()? == previous_len {
-            self.db.cancel_path_resize(&record, &cache_path)?;
-            if fresh {
-                drop(file);
-                let _ = self.db.remove_unreferenced_cache(&cache_path);
-            }
-            if matches!(record.state, FileState::Dirty | FileState::Uploading)
-                && !self.db.excludes_upload(&record)
-            {
-                self.upload_pool.enqueue(record.metadata.remote_id)?;
-            }
-            return resize.map_err(Into::into);
+        let resize = file.set_len(size).map_err(anyhow::Error::from);
+        #[cfg(test)]
+        if resize.is_ok() {
+            // A simulated interruption bypasses normal I/O error handling.
+            checkpoint(ResizeStep::Resized)?;
         }
+        let result = resize.and_then(|()| {
+            #[cfg(test)]
+            checkpoint(ResizeStep::Sync)?;
+            Ok(file.sync_all()?)
+        });
         #[cfg(test)]
-        checkpoint(ResizeStep::Resized)?;
-        #[cfg(test)]
-        let sync = checkpoint(ResizeStep::Sync).and_then(|_| file.sync_all().map_err(Into::into));
-        #[cfg(not(test))]
-        let sync = file.sync_all();
-        #[cfg(test)]
-        if sync.is_ok() {
+        if result.is_ok() {
             checkpoint(ResizeStep::Synced)?;
         }
-        // Even if sync failed, the bytes may already have changed. There is
-        // no handle to close later: hand the checked local version to the live
-        // recovery queue and still report the original I/O failure to FUSE.
         let actual_size = check_identity()?;
+        if let Err(err) = result.and_then(|()| {
+            anyhow::ensure!(actual_size == size, "unexpected length after truncate");
+            Ok(())
+        }) {
+            if actual_size == previous_len {
+                // No bytes changed. Restore the earlier revision, including
+                // an online-only item whose new zero cache failed to sync.
+                self.db.cancel_path_resize(&record, &cache_path)?;
+                if fresh {
+                    drop(file);
+                    let _ = self.db.remove_unreferenced_cache(&cache_path);
+                }
+                if matches!(record.state, FileState::Dirty | FileState::Uploading)
+                    && !self.db.excludes_upload(&record)
+                {
+                    self.upload_pool.enqueue(record.metadata.remote_id)?;
+                }
+            } else {
+                self.db.mark_incomplete_write(
+                    &record.metadata.remote_id,
+                    &cache_path,
+                    Some(actual_size),
+                )?;
+                self.inodes.replace_size(ino, actual_size);
+            }
+            return Err(err);
+        }
         let writer_open = self.write_handles.values().any(|handle| {
             handle.record_remote_id == record.metadata.remote_id
                 && handle.cache_path == cache_path
@@ -625,9 +640,6 @@ impl<B: CloudBackend> TwoDriveFs<B> {
         if !writer_open && !self.db.excludes_upload(&record) {
             self.upload_pool.enqueue(record.metadata.remote_id)?;
         }
-        resize?;
-        sync?;
-        anyhow::ensure!(actual_size == size, "unexpected length after truncate");
         Ok(())
     }
 }
