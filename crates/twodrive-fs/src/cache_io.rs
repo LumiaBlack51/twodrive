@@ -27,6 +27,7 @@ pub(crate) fn has_existing_cache(record: &FileRecord) -> bool {
             | FileState::Cached
             | FileState::Pinned
             | FileState::Writing
+            | FileState::Incomplete
             | FileState::Dirty
             | FileState::Uploading
     ) && record.cache_path.as_deref().is_some_and(|path| {

@@ -112,9 +112,9 @@ class TrayPanel extends StatelessWidget {
       issue != null,
       fallback,
     )) {
+      (_, _, true, _) => ('需要处理', Icons.error, Colors.deepOrange),
       (false, _, _, _) => ('未连接', Icons.cloud_off, Colors.blueGrey),
       (_, true, _, _) => ('同步已暂停', Icons.pause_circle_filled, Colors.orange),
-      (_, _, true, _) => ('需要处理', Icons.error, Colors.deepOrange),
       (_, _, _, true) => (
         '已连接 · 使用系统／代理兜底',
         Icons.warning_amber_rounded,

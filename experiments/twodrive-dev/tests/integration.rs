@@ -690,3 +690,55 @@ async fn delta_auto_falls_back_to_conditional_full_put_on_legacy_dav() {
     .await
     .unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn editable_bridge_mutates_files_and_empty_directories_on_the_bundled_dav_server() {
+    use twodrive_dev::{provider::Backend, readonly_mount::Bridge};
+    let fixture = Fixture::local(true, 1024 * 1024).await;
+    let backend = fixture.backend.clone();
+    let root = fixture.root.clone();
+    tokio::task::spawn_blocking(move || {
+        let dir = tempfile::tempdir().unwrap();
+        let bridge = Bridge::start_writable(
+            Backend::new(backend),
+            dir.path(),
+            &dir.path().join("recovery"),
+        )
+        .unwrap();
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .unwrap();
+        let url = |path: &str| format!("http://{}{path}", bridge.address);
+        let mutate = |method: &str, path: &str, target: Option<&str>| {
+            let mut req = client
+                .request(method.parse().unwrap(), url(path))
+                .bearer_auth(&bridge.token);
+            if let Some(to) = target {
+                req = req.header("Destination", url(to));
+            }
+            if method == "PUT" {
+                req = req.body("test bytes");
+            }
+            let response = req.send().unwrap();
+            assert!(
+                response.status().is_success(),
+                "{method} {path}: {}",
+                response.text().unwrap()
+            );
+        };
+        mutate("MKCOL", "/folder", None);
+        mutate("PUT", "/folder/file", None);
+        mutate("MOVE", "/folder/file", Some("/folder/moved"));
+        assert_eq!(fs::read(root.join("folder/moved")).unwrap(), b"test bytes");
+        mutate("DELETE", "/folder/moved", None);
+        assert!(!root.join("folder/moved").exists());
+        mutate("MOVE", "/folder", Some("/renamed"));
+        assert!(root.join("renamed").is_dir());
+        mutate("DELETE", "/renamed", None);
+        assert!(!root.join("renamed").exists());
+    })
+    .await
+    .unwrap();
+}
